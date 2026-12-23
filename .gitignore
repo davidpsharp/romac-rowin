@@ -1,0 +1,20 @@
+assets/
+third_party/*
+!third_party/riscos-risc3d/
+build/
+*.o
+.DS_Store
+build-mac/
+core
+dist/
+build-prebuilt/
+SPEC.md
+CLAUDE.md
+build-debug/
+__pycache__/
+build-prof/
+build-r3dkit/
+build-risc3d/
+
+# the clean-room hook: kept on disk for the development sessions, not published
+.claude/

@@ -1,0 +1,7 @@
+Tarmac 0.3.0
+describe v0.3.0-297-gbcb20ca
+branch main
+commit bcb20caff3317ee9f8acdede9bcf3bdc01ec08b3
+source https://davidsharp.com/tarmac
+processors a72
+built 2026-12-18 18:49 UTC on darwin arm64

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Built into Runway (__TEXT,__info_plist) so that run outside RoMac.app
+     (a build folder's runway) it is still RoMac: the menu bar's name and the
+     settings' domain. RoMac.app's own Info.plist takes over inside the app. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>RoMac</string>
+	<key>CFBundleDisplayName</key><string>RoMac</string>
+	<key>CFBundleIdentifier</key><string>com.davidsharp.romac</string>
+	<key>CFBundleExecutable</key><string>runway</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSNetworkVolumesUsageDescription</key><string>RISC OS shows the network drives your Mac has connected (NAS shares and other servers) on its icon bar, so you can open and save files on them.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>RISC OS uses your local network for file shares (LanMan98, ShareFS), printers and other computers at home.</string>
+</dict>
+</plist>

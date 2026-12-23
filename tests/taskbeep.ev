@@ -1,0 +1,21 @@
+# a task window (Ctrl-F12), BASIC in it, then VDU7: does it beep?
+20 down 0x3B
+20.1 key 0x0C
+20.2 up 0x3B
+24 down 0x4C
+24.1 key 0x52
+24.2 key 0x3C
+24.3 key 0x3D
+24.4 key 0x2E
+24.5 key 0x50
+24.6 up 0x4C
+24.7 key 0x47
+27 down 0x4C
+27.1 key 0x51
+27.2 key 0x3E
+27.3 key 0x2D
+27.4 up 0x4C
+27.5 key 0x17
+27.6 key 0x47
+29 shot taskwin
+31 quit

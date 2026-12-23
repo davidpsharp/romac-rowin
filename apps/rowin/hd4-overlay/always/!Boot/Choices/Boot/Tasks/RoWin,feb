@@ -1,0 +1,3 @@
+| RoWin's integration task (!Boot.Resources.!RoWin): does nothing except
+| under RoWin. Goes in !Boot.Choices.Boot.Tasks as RoWin.
+IfThere BootResources:!RoWin Then /BootResources:!RoWin

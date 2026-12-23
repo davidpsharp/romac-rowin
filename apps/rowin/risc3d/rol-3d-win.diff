@@ -1,0 +1,93 @@
+--- ../../../third_party/riscos-risc3d/linux/rol-3d.c
++++ work/rol-3d.c
+@@ -283,6 +283,18 @@
+ static int
+ gl_start (void)
+ {
++#ifdef _WIN32
++  /* RoWin: Windows's OpenGL, through EGL's few calls on WGL (egl_wgl.c) */
++  rowin_egl_table ((void **) &egl);
++  display = egl.GetPlatformDisplay (0, 0, 0);
++  if (!display)
++    {
++      snprintf (gl_error, sizeof gl_error, "Windows's OpenGL didn't load");
++      return 0;
++    }
++  hardware = 1;
++  return 1;
++#endif
+   if (access (GLDIR "/lib", F_OK) == 0)
+     {
+       setenv ("__EGL_VENDOR_LIBRARY_DIRS", GLDIR "/share/glvnd/egl_vendor.d", 0);
+@@ -1672,6 +1684,19 @@
+ 	const GLchar *s[2] = { "#version 100\n", (const GLchar *) (a + 2) };
+ 	GLint l[2] = { 13, (GLint) a[1] };
+ 	int mark = es_on_desktop && !memmem (s[1], (size_t) l[1], "#version", 8);
++#ifdef _WIN32
++	/* RoWin: GLSL ES 1.00 as desktop GLSL, which every Windows driver takes */
++	if (es_on_desktop)
++	  {
++	    int n = 0;
++	    const GLchar *t = rowin_es_shader (s[1], l[1], &n);
++	    if (t)
++	      {
++		gl.ShaderSource (a[0], 1, &t, &n);
++		break;
++	      }
++	  }
++#endif
+ 	gl.ShaderSource (a[0], mark ? 2 : 1, s + !mark, l + !mark);
+ 	break;
+       }
+@@ -2109,6 +2134,13 @@
+ 	t[a[1]] = 0;
+ 	src[1] = t;
+ 	int mark = es_on_desktop && !strstr (t, "#version");
++#ifdef _WIN32
++	int tn = 0;
++	if (es_on_desktop && (src[1] = rowin_es_shader (t, (int) a[1], &tn)))
++	  mark = 0;
++	else
++	  src[1] = t;
++#endif
+ 	uint32_t r = gl.CreateShaderProgramv ? gl.CreateShaderProgramv (a[0], mark ? 2 : 1, src + !mark) : 0;
+ 	reply (&r, 4);
+ 	break;
+@@ -3225,6 +3257,37 @@
+ int
+ main (int argc, char **argv)
+ {
++#ifdef _WIN32
++  /* RoWin: Runway (engine/win/risc3d.c) starts this program for each
++     context (--serve PATH EVENT PID: it listens at PATH, a socket file,
++     sets the event named EVENT once it does, and serves the connection
++     Runway, process PID, makes there), and once to say what draws (--info
++     PATH EVENT: to each connection at PATH, until RoWin ends). Windows has
++     no fork, nor abstract socket names. */
++  if (argc > 4 && !strcmp (argv[1], "--serve"))
++    {
++      int c = rowin_accept_one (argv[2], argv[3], argv[4]);
++      if (c < 0)
++	return 1;
++      serve (c);
++      return 0;
++    }
++  if (argc > 3 && !strcmp (argv[1], "--info"))
++    {
++      char out[200] = "none";
++      if (gl_start () && make_context (0))
++	{
++	  const char *r = (const char *) gl.GetString (GL_RENDERER);
++	  int soft = !r || strstr (r, "GDI Generic") || strstr (r, "llvmpipe") || strstr (r, "Basic Render");
++	  snprintf (out, sizeof out, "%s %s", soft ? "software" : "GPU", r ? r : "?");
++	}
++      else
++	snprintf (out, sizeof out, "none %.190s", gl_error);
++      logmsg ("rol-3d: draws with: %s\n", out);
++      rowin_info_loop (argv[2], argv[3], out);
++      return 0;
++    }
++#endif
+   if (argc > 2 && !strcmp (argv[1], "--replay"))
+     return replay (argv[2], argc > 3 ? argv[3] : "frame", argc > 4 ? argv[4] : "/50");
+   if (argc > 1 && !strcmp (argv[1], "--check"))

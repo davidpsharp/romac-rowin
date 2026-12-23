@@ -1,0 +1,16 @@
+| RoMac's integration with the Mac (!Boot.Resources.!RoMac), booted with the
+| desktop. Only under RoMac, which makes IXFS:$.riscos.host; on RISC OS on
+| Linux, or on any other machine, it does nothing.
+| The one file that differs between the apps: !Run and !RunImage are the same
+| for RoWin, which names itself (RoWin) and its command (*Windows) here.
+IfThere IXFS:$.riscos.host Then Set HostIntegration$Dir <Obey$Dir>
+If "<HostIntegration$Dir>"<>"" Then Set HostIntegration$Name RoMac
+| Programs can tell that the host captures the mouse while RISC OS's pointer
+| is off (moves are then relative, and OS_Word 21,3 sticks): games' SDL
+| drops its own RoMac workaround when this is set.
+If "<HostIntegration$Dir>"<>"" Then Set HostIntegration$PointerCapture 1
+| *macOS commands: aliases of RISC OS on Linux's *Linux commands, which work
+| as before. On macOS commands run as the Mac's own user; no password is asked.
+If "<HostIntegration$Dir>"<>"" Then Set Alias$macOS Linux %%*0
+If "<HostIntegration$Dir>"<>"" Then Set Alias$macOSUser LinuxUser %%*0
+If "<HostIntegration$Dir>"<>"" Then Set Alias$macOSPassword LinuxPassword %%*0

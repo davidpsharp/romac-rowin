@@ -1,0 +1,6 @@
+| The integration task (RoMac's, or RoWin's): files dragged to and from the
+| host, the clipboard. Started with the desktop by its boot task in
+| !Boot.Choices.Boot.Tasks; does nothing unless !Boot found the host.
+If "<HostIntegration$Dir>"="" Then IfThere IXFS:$.riscos.host Then Set HostIntegration$Dir <Obey$Dir>
+If "<HostIntegration$Dir>"<>"" Then WimpSlot -min 64K -max 64K
+If "<HostIntegration$Dir>"<>"" Then Run <HostIntegration$Dir>.!RunImage { > null: }

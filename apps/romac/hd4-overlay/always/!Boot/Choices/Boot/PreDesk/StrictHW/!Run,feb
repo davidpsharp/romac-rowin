@@ -1,0 +1,2 @@
+| StrictHW: RoMac and RoWin's strict hardware mode (RUNWAY_STRICT_HARDWARE=1), the RISC OS side
+If "<StrictHW$On>"="1" Then RMLoad <Obey$Dir>.StrictHW

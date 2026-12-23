@@ -1,0 +1,24 @@
+# open Apps, launch applications by double-click, screenshot after each
+6 click 113 738 0x70
+9 shot s01-apps
+10 click 330 305 0x70
+10 click 330 305 0x70
+14 shot s02-draw
+15 click 48 370 0x70
+15 click 48 370 0x70
+19 shot s03-edit
+20 click 48 432 0x70
+20 click 48 432 0x70
+24 shot s04-paint
+25 click 330 432 0x70
+25 click 330 432 0x70
+29 shot s05-scicalc
+30 click 140 305 0x70
+30 click 140 305 0x70
+34 shot s06-chars
+35 click 140 370 0x70
+35 click 140 370 0x70
+39 shot s07-help
+40 click 237 370 0x70
+40 click 237 370 0x70
+44 shot s08-maestro

@@ -1,0 +1,218 @@
+--- ../../../third_party/riscos-risc3d/linux/rol-3d.c	2026-11-18 18:07:16
++++ work/rol-3d.c	2026-11-22 01:35:09
+@@ -283,6 +283,18 @@
+ static int
+ gl_start (void)
+ {
++#ifdef __APPLE__
++  /* RoMac: the Mac's OpenGL, through EGL's few calls on CGL (egl_cgl.c) */
++  romac_egl_table ((void **) &egl);
++  display = egl.GetPlatformDisplay (0, 0, 0);
++  if (!display)
++    {
++      snprintf (gl_error, sizeof gl_error, "the Mac's OpenGL didn't load");
++      return 0;
++    }
++  hardware = 1;
++  return 1;
++#endif
+   if (access (GLDIR "/lib", F_OK) == 0)
+     {
+       setenv ("__EGL_VENDOR_LIBRARY_DIRS", GLDIR "/share/glvnd/egl_vendor.d", 0);
+@@ -1672,6 +1684,19 @@
+ 	const GLchar *s[2] = { "#version 100\n", (const GLchar *) (a + 2) };
+ 	GLint l[2] = { 13, (GLint) a[1] };
+ 	int mark = es_on_desktop && !memmem (s[1], (size_t) l[1], "#version", 8);
++#ifdef __APPLE__
++	/* RoMac: the Mac's OpenGL 2.1 takes GLSL 1.20, not GLSL ES */
++	if (es_on_desktop)
++	  {
++	    int n = 0;
++	    const GLchar *t = romac_es_shader (s[1], l[1], &n);
++	    if (t)
++	      {
++		gl.ShaderSource (a[0], 1, &t, &n);
++		break;
++	      }
++	  }
++#endif
+ 	gl.ShaderSource (a[0], mark ? 2 : 1, s + !mark, l + !mark);
+ 	break;
+       }
+@@ -2109,6 +2134,13 @@
+ 	t[a[1]] = 0;
+ 	src[1] = t;
+ 	int mark = es_on_desktop && !strstr (t, "#version");
++#ifdef __APPLE__
++	int tn = 0;
++	if (es_on_desktop && (src[1] = romac_es_shader (t, (int) a[1], &tn)))
++	  mark = 0;
++	else
++	  src[1] = t;
++#endif
+ 	uint32_t r = gl.CreateShaderProgramv ? gl.CreateShaderProgramv (a[0], mark ? 2 : 1, src + !mark) : 0;
+ 	reply (&r, 4);
+ 	break;
+@@ -2638,8 +2670,14 @@
+   int p[2];
+   if (pipe (p))
+     return;
++#ifdef __APPLE__
++  /* RoMac: in a fresh process, as each context is (romac_spawn_serve) */
++  pid_t pid = romac_spawn_kind (p);
++  if (0)
++#else
+   pid_t pid = fork ();
+   if (pid == 0)
++#endif
+     {
+       close (p[0]);
+       char out[200] = "none";
+@@ -3221,10 +3259,74 @@
+ 	   (unsigned long long) commands, frame, written, (const char *) gl.GetString (GL_RENDERER));
+   return 0;
+ }
++
++#ifdef __APPLE__
++/* RoMac: this program, started again for one context (--serve FD) or to
++   say what draws (--kind, on standard output) */
++#include <spawn.h>
++extern char **environ;
++static char romac_self[1024];
+ 
++static pid_t
++romac_spawn (char *const *args, posix_spawn_file_actions_t *fa)
++{
++  pid_t pid = -1;
++  return posix_spawn (&pid, romac_self, fa, 0, args, environ) == 0 ? pid : -1;
++}
++
+ int
++romac_spawn_serve (int c)
++{
++  char fd[16];
++  snprintf (fd, sizeof fd, "%d", c);
++  fcntl (c, F_SETFD, 0);			/* (kept across the exec) */
++  char *args[] = { romac_self, "--serve", fd, 0 };
++  pid_t pid = romac_spawn (args, 0);
++  return pid > 0 ? 0 : -1;
++}
++
++pid_t
++romac_spawn_kind (int *p)
++{
++  posix_spawn_file_actions_t fa;
++  posix_spawn_file_actions_init (&fa);
++  posix_spawn_file_actions_adddup2 (&fa, p[1], 1);
++  posix_spawn_file_actions_addclose (&fa, p[0]);
++  char *args[] = { romac_self, "--kind", 0 };
++  pid_t pid = romac_spawn (args, &fa);
++  posix_spawn_file_actions_destroy (&fa);
++  close (p[1]);
++  return pid;
++}
++#endif
++
++int
+ main (int argc, char **argv)
+ {
++#ifdef __APPLE__
++  if (!realpath (argv[0], romac_self))
++    snprintf (romac_self, sizeof romac_self, "%s", argv[0]);
++  if (argc > 2 && !strcmp (argv[1], "--serve"))
++    {
++      signal (SIGPIPE, SIG_IGN);
++      home ();
++      serve (atoi (argv[2]));
++      return 0;
++    }
++  if (argc > 1 && !strcmp (argv[1], "--kind"))
++    {
++      char out[200] = "none";
++      if ((gl_start () || software_display ()) && make_context (0))
++	{
++	  const char *r = (const char *) gl.GetString (GL_RENDERER);
++	  snprintf (out, sizeof out, "%s %s", hardware ? "GPU" : "software", r ? r : "?");
++	}
++      else
++	snprintf (out, sizeof out, "none %.190s", gl_error);
++      if (write (1, out, strlen (out) + 1) < 0) { }
++      return 0;
++    }
++#endif
+   if (argc > 2 && !strcmp (argv[1], "--replay"))
+     return replay (argv[2], argc > 3 ? argv[3] : "frame", argc > 4 ? argv[4] : "/50");
+   if (argc > 1 && !strcmp (argv[1], "--check"))
+@@ -3270,6 +3372,25 @@
+   int l = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   struct sockaddr_un a = { .sun_family = AF_UNIX };
+   static const char nm[] = "rol-3d";
++#ifdef __APPLE__
++  /* RoMac: macOS has no abstract names: the sockets are files in
++     ROMAC_3D_DIR (RoMac's, which it connects RISC OS's names to) */
++  const char *dir = getenv ("ROMAC_3D_DIR");
++  if (!dir || strlen (dir) + sizeof "/rol-3d-info" > sizeof a.sun_path)
++    {
++      logmsg ("rol-3d: ROMAC_3D_DIR %s\n", dir ? "is too long for a socket's name" : "isn't set");
++      return 1;
++    }
++  snprintf (a.sun_path, sizeof a.sun_path, "%s/%s", dir, nm);
++  unlink (a.sun_path);
++  if (l < 0 || bind (l, (struct sockaddr *) &a, (socklen_t) SUN_LEN (&a)) || listen (l, 8))
++    return 1;
++  int li = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++  struct sockaddr_un ai = { .sun_family = AF_UNIX };
++  snprintf (ai.sun_path, sizeof ai.sun_path, "%s/rol-3d-info", dir);
++  unlink (ai.sun_path);
++  if (li >= 0 && (bind (li, (struct sockaddr *) &ai, (socklen_t) SUN_LEN (&ai)) || listen (li, 8)))
++#else
+   memcpy (a.sun_path + 1, nm, sizeof nm - 1);	/* abstract */
+   if (l < 0 || bind (l, (struct sockaddr *) &a, offsetof (struct sockaddr_un, sun_path) + sizeof nm)
+       || listen (l, 8))
+@@ -3281,6 +3402,7 @@
+   memcpy (ai.sun_path + 1, nmi, sizeof nmi - 1);
+   if (li >= 0 && (bind (li, (struct sockaddr *) &ai, offsetof (struct sockaddr_un, sun_path) + sizeof nmi)
+ 		  || listen (li, 8)))
++#endif
+     {
+       close (li);
+       li = -1;
+@@ -3318,8 +3440,21 @@
+   for (;;)
+     {
+       struct pollfd pf[2] = { { l, POLLIN, 0 }, { li, POLLIN, 0 } };
++#ifdef __APPLE__
++      /* RoMac: ends with RoMac, which started it (its contexts end as
++	 their connections close) */
++      static pid_t parent;
++      if (!parent)
++	parent = getppid ();
++      int got = poll (pf, li >= 0 ? 2 : 1, 1000);
++      if (getppid () != parent)
++	return 0;
++      if (got <= 0)
++	continue;
++#else
+       if (poll (pf, li >= 0 ? 2 : 1, -1) < 0)
+ 	continue;
++#endif
+       if (li >= 0 && (pf[1].revents & POLLIN))
+ 	{
+ 	  int q = accept4 (li, 0, 0, SOCK_CLOEXEC);
+@@ -3344,6 +3479,16 @@
+ 	  logmsg ("rol-3d: zero-copy frames: %s\n", card[0] ? card : "no display card makes buffers (read back only)");
+ 	}
+       int cf = card[0] ? open_card (card) : -1;
++#ifdef __APPLE__
++      /* RoMac: a forked process can't use macOS's GPU services (Metal's
++	 shader compiler is another process, reached by XPC): each context
++	 is this program started again, given the connection */
++      if (romac_spawn_serve (c) == 0)
++	{
++	  close (c);
++	  continue;
++	}
++#endif
+       if (fork () == 0)
+ 	{
+ 	  close (l);

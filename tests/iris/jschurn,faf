@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html><head><title>JIT churn</title>
+<style>html,body{margin:0;height:100%;background:#808080;font:24px sans-serif;color:#fff}
+td{padding:1px}</style>
+</head><body><div id="r">waiting</div><div id="w"></div>
+<script>
+// A fixed amount of work that goes through a lot of different code, again
+// and again, as a JavaScript-heavy page does (Google's suggestions): many
+// distinct functions (each compiled by Iris's JIT), regular expressions,
+// JSON, strings, and tables laid out. Blue while it runs, then green (or
+// red if a check failed). tests/iris-churn-mac.sh times blue to green.
+var K = 600, ROUNDS = 15;
+function src(i) {
+  var p = 'p' + i, q = 'q' + (i * 7 % 13), b = [];
+  b.push('var o = {' + p + ': x, ' + q + ': x + ' + i + ', k' + (i % 5) + ': "' + p + '"}, s = 0;');
+  switch (i % 6) {
+    case 0: b.push('for (var j = 0; j < 40; j++) s = (s * 31 + (o.' + p + ' ^ j) + ' + i + ') | 0;'); break;
+    case 1: b.push('var a = []; for (var j = 0; j < 30; j++) a.push((j * ' + (i + 3) + ') % 97); a.sort(function(u, v) { return u - v; }); s = a[' + (i % 30) + '] + a.length;'); break;
+    case 2: b.push('var t = "' + p + '-" + x; for (var j = 0; j < 8; j++) t = t.replace(/(\\d)/g, "$1' + (i % 10) + '").slice(0, 40); s = t.length + t.charCodeAt(' + (i % 3) + ');'); break;
+    case 3: b.push('var j = JSON.parse(JSON.stringify({a: [x, ' + i + ', "' + q + '"], b: {c: o.' + q + '}})); s = j.a[1] + j.b.c - x;'); break;
+    case 4: b.push('try { if (x % ' + (i % 7 + 2) + ' === 0) throw new Error("' + p + '"); s = Math.floor(Math.sqrt(x * ' + (i + 1) + ') * 100); } catch (e) { s = e.message.length; }'); break;
+    case 5: b.push('var f = function(n) { return n < 2 ? n : f(n - 1) + f(n - 2); }; s = f(' + (8 + i % 6) + ') + o.k' + (i % 5) + '.length;'); break;
+  }
+  b.push('return s;');
+  return b.join('\n');
+}
+var fns = [], ok = true, h = 0, w = document.getElementById('w');
+function table(r) {
+  var rows = [];
+  for (var i = 0; i < 120; i++)
+    rows.push('<tr><td style="color:#' + ((i * 4093 + r) % 4096).toString(16) + ';font-size:' + (8 + i % 9) + 'px">' + i + '</td><td>' + 'x'.repeat(i % 17) + '</td></tr>');
+  w.innerHTML = '<table>' + rows.join('') + '</table>';
+  var n = w.offsetHeight;
+  w.innerHTML = '';
+  return n;
+}
+function run() {
+  for (var i = 0; i < K; i++) fns.push(new Function('x', src(i)));
+  for (var r = 0; r < ROUNDS; r++)
+    for (var i = 0; i < K; i++) {
+      for (var n = 0; n < 20; n++) h = (h * 17 + fns[i](n + r)) | 0;
+      if (i % 50 === 0) ok = table(r * K + i) > 0 && ok;
+    }
+  document.body.style.background = ok ? '#00c800' : '#c80000';
+  document.getElementById('r').textContent = (ok ? 'PASS ' : 'FAIL ') + h;
+}
+window.onload = function() {
+  document.body.style.background = '#0000c8';
+  document.getElementById('r').textContent = 'running';
+  setTimeout(run, 1000);
+};
+</script></body></html>

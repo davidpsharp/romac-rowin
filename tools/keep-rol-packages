@@ -1,0 +1,103 @@
+#!/bin/sh
+# keep-rol-packages
+# Part of RoMac and RoWin, RISC OS on macOS and Windows: https://davidsharp.com/romac-rowin
+# Copyright (c) 2026, David Sharp. BSD 2-Clause licence, see LICENSE.
+#
+# Keep a copy of every RISC OS on Linux package as soon as it's published.
+#
+#   tools/keep-rol-packages [--no-upload] [--tag TAG] [PACKAGE_VERSION.deb ...]
+#
+# RISC OS on Linux's package repository (https://adyoull.github.io/riscos-rolpkg)
+# keeps only the newest two builds of each package, so a build we test can be
+# gone a few days later (riscos-support 1.0.0093-1, tested 27 November, was gone
+# by 6 December). Nothing is tested that hasn't been kept first (David,
+# 2026-12-06), so run this before testing a new build, and regularly anyway.
+#
+# Each run:
+#  1. fetches the repository's package lists, checked against its InRelease;
+#  2. downloads every .deb they list (but the Linux kernels) that isn't in $ROL_ARCHIVE yet (default
+#     ~/code/romac-packages-debs), checked against the lists' SHA-256, and
+#     never changes a file already kept;
+#  3. uploads each kept .deb that no release of RoMac's packages repository
+#     (github.com/davidpsharp/romac-packages) has yet to release TAG (default
+#     debs-YYYY-MM-DD, today, made as an untested pre-release when new), with
+#     that release's SHA256SUMS brought up to date.
+# Given .deb names, step 3 uploads just those (to put a tested set in the
+# release its tested-releases URLs name, e.g. --tag debs-2026-11-28).
+#
+set -eu
+REPO=${ROL_REPO:-https://adyoull.github.io/riscos-rolpkg}
+GH=${ROMAC_PACKAGES_REPO:-davidpsharp/romac-packages}
+ARCH=${ROL_ARCHIVE:-$HOME/code/romac-packages-debs}
+upload=1 tag=debs-$(date +%Y-%m-%d)
+while [ $# -gt 0 ]; do
+	case $1 in
+	--no-upload) upload=0 ;;
+	--tag) tag=${2:?TAG}; shift ;;
+	-*) echo "keep-rol-packages: unknown option $1" >&2; exit 2 ;;
+	*) break ;;
+	esac
+	shift
+done
+mkdir -p "$ARCH"
+t=$(mktemp -d "${TMPDIR:-/tmp}/keep-rol.XXXXXX")
+trap 'rm -r "$t"' EXIT
+
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+get() { curl -fsSL --retry 2 --connect-timeout 20 -o "$1" "$2"; }
+
+# 1. the package lists
+get "$t/InRelease" "$REPO/dists/rol/InRelease"
+: > "$t/entries"
+for a in arm64 all; do
+	get "$t/Packages-$a" "$REPO/dists/rol/main/binary-$a/Packages"
+	want=$(awk -v f="main/binary-$a/Packages" '/^SHA256:/ { s = 1; next } /^[A-Za-z]/ { s = 0 } s && $3 == f { print $1 }' "$t/InRelease")
+	[ -n "$want" ] && [ "$(sha "$t/Packages-$a")" = "$want" ] ||
+		{ echo "keep-rol-packages: the $a package list doesn't match InRelease" >&2; exit 1; }
+	# FILENAME SHA256 per package
+	# (not the Linux kernels: RoMac uses none, and they're GPL, with source to go with them)
+	awk '/^Filename:/ { f = $2 } /^SHA256:/ { s = $2 } /^$/ { if (f != "") print f, s; f = s = "" }
+	     END { if (f != "") print f, s }' "$t/Packages-$a" | grep -v '^pool/riscos-kernel-' >> "$t/entries"
+done
+
+# 2. download what isn't kept yet
+new=0
+while read -r f s; do
+	b=$(basename "$f")
+	if [ -f "$ARCH/$b" ]; then
+		[ "$(sha "$ARCH/$b")" = "$s" ] || echo "warning: $b kept differs from the repository's (kept copy unchanged)" >&2
+		continue
+	fi
+	get "$t/$b" "$REPO/$f"
+	[ "$(sha "$t/$b")" = "$s" ] || { echo "keep-rol-packages: $b doesn't match its SHA-256" >&2; exit 1; }
+	mv "$t/$b" "$ARCH/$b"; chmod 444 "$ARCH/$b"
+	echo "kept $b"; new=$((new + 1))
+done < "$t/entries"
+[ $new -gt 0 ] || echo "nothing new in the repository"
+(cd "$ARCH" && shasum -a 256 *.deb > SHA256SUMS)
+
+[ $upload = 1 ] || exit 0
+
+# 3. upload what no release has
+gh release list -R "$GH" --limit 200 --json tagName --jq '.[].tagName' > "$t/tags"
+: > "$t/have"
+while read -r r; do
+	gh release view "$r" -R "$GH" --json assets --jq '.assets[].name' >> "$t/have"
+done < "$t/tags"
+if [ $# -gt 0 ]; then printf '%s\n' "$@"; else (cd "$ARCH" && ls *.deb); fi > "$t/want"
+: > "$t/up"
+while read -r b; do
+	[ -f "$ARCH/$b" ] || { echo "keep-rol-packages: $b isn't kept in $ARCH" >&2; exit 1; }
+	grep -qxF "$b" "$t/have" || echo "$b" >> "$t/up"
+done < "$t/want"
+[ -s "$t/up" ] || { echo "every kept package is in $GH's releases"; exit 0; }
+if ! grep -qxF "$tag" "$t/tags"; then
+	gh release create "$tag" -R "$GH" --prerelease --title "Untested: RISC OS on Linux packages of $tag" \
+	    --notes "Copies of RISC OS on Linux's packages, exactly as published at $REPO and checked against its package lists when downloaded, kept here because that repository keeps only the newest two builds. Not yet tested with RoMac or RoWin unless tested-releases lists them. Check with: shasum -a 256 -c SHA256SUMS" >/dev/null
+fi
+(cd "$ARCH" && xargs gh release upload "$tag" -R "$GH" < "$t/up")
+# the release's SHA256SUMS: every .deb it now holds
+gh release view "$tag" -R "$GH" --json assets --jq '.assets[].name' | grep '\.deb$' |
+    (cd "$ARCH" && xargs shasum -a 256) > "$t/SHA256SUMS"
+gh release upload "$tag" -R "$GH" --clobber "$t/SHA256SUMS"
+echo "uploaded to $tag:"; sed 's/^/  /' "$t/up"

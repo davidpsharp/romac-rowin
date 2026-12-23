@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html><head><title>JIT float: running</title>
+<style>html,body{margin:0;height:100%;background:#808080;font:32px sans-serif;color:#fff}</style>
+</head><body><div id="r">running</div>
+<script>
+// Floating point for JavaScriptCore's JIT (VFP and Advanced SIMD in Tarmac): a Mandelbrot
+// count and a small n-body run, only + - * / and sqrt (correctly rounded, so the results
+// are exact and the same everywhere), checked against values worked out off the machine.
+function mand(w, h, it) {
+  var tot = 0;
+  for (var y = 0; y < h; y++) {
+    var ci = (y / h) * 2.0 - 1.0;
+    for (var x = 0; x < w; x++) {
+      var cr = (x / w) * 3.0 - 2.0, zr = 0.0, zi = 0.0, n = 0;
+      while (n < it && zr * zr + zi * zi <= 4.0) { var t = zr * zr - zi * zi + cr; zi = 2.0 * zr * zi + ci; zr = t; n++; }
+      tot += n;
+    }
+  }
+  return tot;
+}
+function nbody(steps) {
+  var xs = [0.0, 1.0, 0.0, -1.5], ys = [0.0, 0.0, 1.25, 0.5], vx = [0.0, 0.0, -0.8, 0.3], vy = [0.0, 0.9, 0.0, -0.4];
+  var m = [10.0, 0.1, 0.2, 0.05], dt = 0.001;
+  for (var s = 0; s < steps; s++) {
+    for (var i = 0; i < 4; i++) {
+      var ax = 0.0, ay = 0.0;
+      for (var j = 0; j < 4; j++) if (i != j) {
+        var dx = xs[j] - xs[i], dy = ys[j] - ys[i], d2 = dx * dx + dy * dy + 0.01, inv = 1.0 / (d2 * Math.sqrt(d2));
+        ax += m[j] * dx * inv; ay += m[j] * dy * inv;
+      }
+      vx[i] += ax * dt; vy[i] += ay * dt;
+    }
+    for (var i = 0; i < 4; i++) { xs[i] += vx[i] * dt; ys[i] += vy[i] * dt; }
+  }
+  return xs[0] + ys[1] + xs[2] * ys[3];
+}
+function round() { return mand(120, 80, 200) === 540260 && nbody(3000) === 0.5698955299585913; }
+var ok = true, t0 = Date.now(), times = [], n = 0;
+while (Date.now() - t0 < 60000) { var a = Date.now(); ok = round() && ok; times.push(Date.now() - a); n++; }
+document.body.style.background = ok ? '#00c800' : '#c80000';
+document.getElementById('r').textContent = (ok ? 'PASS ' : 'FAIL ') + n + ' rounds in ' + (Date.now() - t0) +
+  ' ms; first ' + times[0] + ', second ' + times[1] + ', median ' + times.slice().sort(function(x,y){return x-y})[n>>1] + ', last ' + times[n-1] + ' ms';
+</script></body></html>

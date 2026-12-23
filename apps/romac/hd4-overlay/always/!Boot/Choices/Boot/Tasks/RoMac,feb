@@ -1,0 +1,3 @@
+| RoMac's integration task (!Boot.Resources.!RoMac): does nothing except
+| under RoMac. Goes in !Boot.Choices.Boot.Tasks as RoMac.
+IfThere BootResources:!RoMac Then /BootResources:!RoMac

@@ -1,0 +1,11 @@
+REM stale2: a routine run 2000 times (translated), its 2nd word changed without a sync
+DIM s% 64: s%=(s%+31) AND NOT 31
+!s%=&E3A00000: s%!4=&E2800001: s%!8=&E1A0F00E
+SYS "OS_SynchroniseCodeAreas",1,s%,s%+8
+FOR i%=1 TO 2000: a%=USR(s%): NEXT
+s%!4=&E2800002
+FOR i%=1 TO 50: b%=USR(s%): NEXT
+SYS "OS_SynchroniseCodeAreas",1,s%,s%+8
+c%=USR(s%)
+PRINT "stale2: before ";a%;" changed, no sync ";b%;" after sync ";c%
+IF b%=1 THEN PRINT "stale2: old code ran (as a Pi)" ELSE PRINT "stale2: new code ran without a sync"

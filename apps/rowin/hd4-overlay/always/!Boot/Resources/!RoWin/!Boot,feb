@@ -1,0 +1,12 @@
+| RoWin's integration with Windows (!Boot.Resources.!RoWin), booted with the
+| desktop. Only under RoWin, which makes IXFS:$.riscos.host; on RISC OS on
+| Linux, or on any other machine, it does nothing.
+| The one file that differs from RoMac's !RoMac: !Run and !RunImage are
+| RoMac's (apps/romac/hd4-overlay), copied in when RoWin is built.
+IfThere IXFS:$.riscos.host Then Set HostIntegration$Dir <Obey$Dir>
+If "<HostIntegration$Dir>"<>"" Then Set HostIntegration$Name RoWin
+| *Windows commands: aliases of RISC OS on Linux's *Linux commands, which
+| work as before. Commands run as the PC's own user; no password is asked.
+If "<HostIntegration$Dir>"<>"" Then Set Alias$Windows Linux %%*0
+If "<HostIntegration$Dir>"<>"" Then Set Alias$WindowsUser LinuxUser %%*0
+If "<HostIntegration$Dir>"<>"" Then Set Alias$WindowsPassword LinuxPassword %%*0

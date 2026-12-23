@@ -1,0 +1,887 @@
+REM >!RunImage
+REM RoMac's (or RoWin's) integration: a background Wimp task (no icon) that
+REM gives RISC OS files dragged from the Mac, and shares text on the
+REM clipboard with the Mac. (!Boot sets the *macOS command aliases, and
+REM HostIntegration$Name, the task's name: RoMac, or RoWin.)
+REM
+REM RoMac (Runway's apps/romac/macwin.m) and this task talk through files in
+REM RoMac's own folder, IXFS:$.riscos.host:
+REM   drop          RISC OS paths (one a line) dropped on the window; the
+REM                 pointer is already where they were dropped. A first line
+REM                 "#paste" (Command-V): given to the window with the input
+REM                 focus instead (none: nothing happens); an image
+REM                 (a made-up "*" name) to a program is pasted (Ctrl-V)
+REM   clip-mac      the Mac's clipboard (Latin-1, LF line ends), or for an
+REM   clip-mac-spr  image with no text, the image as a sprite and
+REM   clip-mac-png  as a PNG (a paste gets the type it asks for), with
+REM   clip-mac-new  made when it changes: this task claims the clipboard
+REM   clip-ro       a RISC OS program's clipboard, saved here, with
+REM   clip-ro-new   made once it is complete: RoMac gives it to the Mac
+REM   dragout       a drag left RoMac's window (holds a folder number N):
+REM                 this task opens a window under the pointer and makes
+REM   dragout-open  then RoMac lets the button go, so what was dragged is
+REM                 dropped on that window; it goes into out.N, and
+REM   dragout-done  says it's there: RoMac makes it a Mac drag
+REM   dragout-src   (with dragout-done) each Filer object's own path, one a
+REM                 line: "=" first for one RoMac gives as itself (a folder,
+REM                 or a file whose name has an extension, on IXFS: the
+REM                 host's own file, any size), "+" for one copied into out.N.
+REM                 A drag out dropped back on RoMac's window gives these
+REM                 back to RISC OS, as the end of RISC OS's own drag
+REM   dragout-cancel  RoMac saw a selection box: the window closes
+REM   refresh       Show Hidden Mac Files changed: this task tells the Filer
+REM                 IXFS changed, so its windows are read again
+REM   ready         made after each of drop, clip-mac-new, dragstart, dragout
+REM                 and refresh: the one file this task looks for at each poll
+REM                 (a look-up through IXFS costs much more on Windows); it
+REM                 deletes it, then looks for the others
+REM   flag-at       (made at start) the address, in hex, of a word in the
+REM                 RMA that RoMac sets to 1 after making "ready" (if the
+REM                 next word is &52574C46, "FLWR"): the task looks for
+REM                 "ready" only then, or every 5 s (a look through IXFS is
+REM                 some 20 system calls; ten a second were most of an idle
+REM                 RISC OS's file work on Windows)
+REM   here          Alt+Menu on a Filer window opens this task's menu
+REM                 (a filter on the Filer's mouse clicks, in the RMA, takes
+REM                 the click from the Filer); its choice: the action (show,
+REM                 copy, rocopy, terminal or rish) on one line, the
+REM                 folder's IXFS:$ path on the next (rocopy: its RISC OS
+REM                 path as the window's title has it). RoMac deletes it once done; for
+REM                 rish, this task then opens a RiSH terminal, whose shell
+REM                 RoMac starts in that folder
+REM   show-dragout  (read at start) shows that window, for finding faults:
+REM                 set by "defaults write com.davidsharp.romac
+REM                 ShowDragOutWindow -bool YES" or RUNWAY_SHOW_DRAGOUT=1
+REM
+REM Copyright (c) 2026, David Sharp. BSD 2-Clause licence (Runway's, the engine RoMac is built on).
+
+SYS "OS_ChangeRedirection", 0, 0 : REM !Run sends BASIC's "renumbered" to null:
+name$ = "RoMac" : REM the task's name, until PROCinit reads it
+filt% = 0
+ON ERROR PROCfail : END
+PROCinit
+REPEAT
+  PROCpoll
+UNTIL quit%
+PROCfinish
+END
+
+DEF PROCinit
+  quit% = FALSE
+  own% = FALSE
+  clip_type% = &FFF : clip_src$ = "IXFS:$.riscos.host.clip-mac"
+  req_ref% = -1 : ack_ref% = -1 : save_ref% = -1
+  dir$ = "IXFS:$.riscos.host."
+  DIM pend_ref%(63), pend_src$(63), pend_made%(63) : pend% = 0
+  DIM b% 1024, w% 100, msgs% 32, c% 1024
+  msgs%!0 = 1 : REM Message_DataSave
+  msgs%!4 = 2 : REM Message_DataSaveAck
+  msgs%!8 = 3 : REM Message_DataLoad
+  msgs%!12 = 4 : REM Message_DataLoadAck
+  msgs%!16 = 15 : REM Message_ClaimEntity
+  msgs%!20 = 16 : REM Message_DataRequest
+  msgs%!24 = 0
+  name$ = FNvar("HostIntegration$Name") : IF name$ = "" THEN name$ = "RoMac"
+  SYS "Wimp_Initialise", 380, &4B534154, name$, msgs% TO , task%
+  REM a window that is never opened: clipboard transfers name one
+  w%!0 = 0 : w%!4 = 0 : w%!8 = 64 : w%!12 = 64
+  w%!16 = 0 : w%!20 = 0 : w%!24 = -1 : w%!28 = &80000000
+  w%?32 = 7 : w%?33 = 2 : w%?34 = 7 : w%?35 = 1
+  w%?36 = 3 : w%?37 = 1 : w%?38 = 12 : w%?39 = 0
+  w%!40 = 0 : w%!44 = -64 : w%!48 = 64 : w%!52 = 0
+  w%!56 = 0 : w%!60 = 0 : w%!64 = 1 : w%!68 = 0
+  w%!72 = 0 : w%!76 = 0 : w%!80 = 0 : w%!84 = 0
+  SYS "Wimp_CreateWindow", , w% TO win%
+  REM the drag-out window, opened at the pointer: drawn by the Wimp, with
+  REM no frame and no background (colours 255), so it isn't seen; or, with
+  REM the setting for finding faults (RoMac makes show-dragout here), a
+  REM grey square with a frame
+  w%!28 = &80000010 : w%?32 = 255 : w%?35 = 255
+  IF FNexists(dir$ + "show-dragout") THEN w%?32 = 7 : w%?35 = 1
+  SYS "Wimp_CreateWindow", , w% TO dwin%
+  dragging% = FALSE : drag_ok% = TRUE
+  check_all% = TRUE : REM (at the start: anything already waiting)
+  looks% = 0
+  SYS "XOS_Module", 6, , , 16 TO , , flag% ;k%
+  IF k% AND 1 THEN flag% = 0
+  IF flag% THEN !flag% = 0 : flag%!4 = &52574C46 : PROCput("flag-at", STR$~flag%)
+  here_path$ = "" : rish_wait% = 0 : menu_open% = FALSE
+  DIM hmenu% 28 + 24 * 5, htext% 160
+  PROCfilter_on
+ENDPROC
+
+DEF PROCpoll
+  LOCAL reason%, now%
+  SYS "OS_ReadMonotonicTime" TO now%
+  IF dragging% THEN
+    SYS "Wimp_PollIdle", &3972, b%, now% + 2 TO reason%
+  ELSE
+    SYS "Wimp_PollIdle", &3972, b%, now% + 10 TO reason%
+  ENDIF
+  CASE reason% OF
+    WHEN 0 : PROCidle
+    WHEN 9 : PROChere_choice
+    WHEN 17, 18 : PROCmessage
+  ENDCASE
+ENDPROC
+
+DEF PROCfinish
+  PROCfilter_off
+  IF flag% THEN
+    SYS "XOS_File", 6, dir$ + "flag-at"
+    flag%!4 = 0
+    SYS "XOS_Module", 7, , flag%
+  ENDIF
+  SYS "Wimp_CloseDown", task%, &4B534154
+ENDPROC
+
+DEF PROCfail
+  LOCAL e%
+  ON ERROR OFF
+  PROCfilter_off
+  DIM e% 260
+  !e% = ERR
+  $(e% + 4) = REPORT$ + " (" + name$ + ", line " + STR$ ERL + ")" + CHR$0
+  SYS "Wimp_ReportError", e%, 1, name$
+  SYS "Wimp_CloseDown"
+ENDPROC
+
+REM a line in IXFS:$.riscos.host.log, for finding faults
+DEF PROClog(l$)
+  LOCAL f%
+  f% = OPENUP(dir$ + "log")
+  IF f% = 0 THEN f% = OPENOUT(dir$ + "log")
+  IF f% = 0 THEN ENDPROC
+  PTR#f% = EXT#f%
+  BPUT#f%, l$
+  CLOSE#f%
+ENDPROC
+
+REM ---- what RoMac has left for this task ----
+
+DEF PROCidle
+  IF filt% THEN IF !filt% THEN PROChere_click
+  IF rish_wait% THEN PROCrish_wait
+  IF dragging% THEN PROCdragout_wait
+  IF NOT check_all% THEN
+    IF flag% THEN
+      looks% += 1
+      IF !flag% = 0 AND looks% < 50 THEN ENDPROC
+      looks% = 0 : !flag% = 0
+    ENDIF
+    IF NOT FNexists(dir$ + "ready") THEN ENDPROC
+  ENDIF
+  check_all% = FALSE : SYS "XOS_File", 6, dir$ + "ready"
+  IF FNexists(dir$ + "dragstart") THEN PROCdragstart
+  IF FNexists(dir$ + "dragout") THEN PROCdragout_open
+  REM the Mac's clipboard claimed before a drop: a pasted image's Ctrl-V
+  REM (in the drop) must find it this task's
+  IF FNexists(dir$ + "clip-mac-new") THEN
+    SYS "XOS_File", 6, dir$ + "clip-mac-new"
+    PROCclaim
+  ENDIF
+  IF FNexists(dir$ + "drop") THEN PROCdrop
+  IF FNexists(dir$ + "refresh") THEN
+    SYS "XOS_File", 6, dir$ + "refresh"
+    PROCrefresh
+  ENDIF
+ENDPROC
+
+REM every Filer window on IXFS read again: a file changed (UpCall 3) whose
+REM name the Filer can't place in a window makes it mark all the windows on
+REM that filing system out of date (RISC OS Open's Filer, s.UpCall)
+DEF PROCrefresh
+  LOCAL fs%
+  SYS "XOS_FSControl", 13, "IXFS", 0 TO , fs%
+  IF fs% = 0 THEN ENDPROC
+  SYS "XOS_UpCall", 3, "romac-refresh", 0, 0, 0, 0, 0, 0, fs%, 1
+  PROClog("refresh: Filer windows on IXFS (filing system " + STR$fs% + ")")
+ENDPROC
+
+REM a system variable's value ("" when it isn't set)
+DEF FNvar(v$)
+LOCAL l%, fl%
+SYS "XOS_ReadVarVal", v$, b%, 255, 0, 3 TO ,, l% ; fl%
+IF (fl% AND 1) THEN = ""
+b%?l% = 13
+= $b%
+
+DEF FNexists(f$)
+  LOCAL t%, flags%
+  SYS "XOS_File", 17, f$ TO t% ;flags%
+  IF flags% AND 1 THEN = FALSE
+= t% = 1
+
+REM ---- files dropped from the Mac ----
+REM An application gets Message_DataLoad with the file's own path, as for a
+REM drag inside RISC OS. A Filer window only acknowledges DataLoad, so it
+REM gets Message_DataSave as a saving program would send: its DataSaveAck
+REM names the destination, and the file is copied there (*Filer_Copy, so a
+REM large copy multitasks).
+
+DEF PROCdrop
+  LOCAL f%, p$, w%, i%, x%, y%, filer%, made%, paste%
+  f% = OPENIN(dir$ + "drop")
+  IF f% = 0 THEN ENDPROC
+  p$ = "" : IF NOT EOF#f% THEN p$ = GET$#f%
+  paste% = p$ = "#paste"
+  IF NOT paste% THEN PTR#f% = 0
+  REM a paste goes to the window with the input focus (a selected Filer
+  REM window, or a program's at its caret), as a key would: none, nothing
+  REM happens; a drop to the window under the pointer
+  IF paste% THEN
+    SYS "Wimp_GetCaretPosition", , b%
+    w% = b%!0 : i% = b%!4 : x% = b%!8 : y% = b%!12
+    IF w% = -1 THEN
+      PROClog("paste: no window has the input focus")
+      CLOSE#f% : SYS "XOS_File", 6, dir$ + "drop"
+      ENDPROC
+    ENDIF
+    b%!100 = w% : SYS "Wimp_GetWindowState", , b% + 100
+    x% += b%!104 - b%!120 : y% += b%!116 - b%!124
+    PROClog("paste to the focus: window " + STR$~w% + " icon " + STR$i% + " of " + FNowner(w%, i%))
+  ELSE
+    SYS "Wimp_GetPointerInfo", , b%
+    x% = b%!0 : y% = b%!4 : w% = b%!12 : i% = b%!16
+    PROClog("drop at " + STR$x% + "," + STR$y% + " on window " + STR$~w% + " icon " + STR$i% + " of " + FNowner(w%, i%))
+  ENDIF
+  filer% = FNowner(w%, i%) = "Filer"
+  WHILE NOT EOF#f%
+    p$ = GET$#f%
+    made% = LEFT$(p$, 1) = "*"
+    IF made% THEN p$ = MID$(p$, 2)
+    IF paste% AND made% AND NOT filer% AND p$ <> "" THEN
+      REM an image pasted on a program's window: Ctrl-V to the caret, and
+      REM the program asks this task for the clipboard
+      PROClog("paste: Ctrl-V")
+      SYS "OS_Byte", 138, 0, 22
+      p$ = "" : PTR#f% = EXT#f%
+    ENDIF
+    IF p$ <> "" AND w% <> -1 THEN PROCgive(p$, w%, i%, x%, y%, filer%)
+  ENDWHILE
+  CLOSE#f%
+  SYS "XOS_File", 6, dir$ + "drop"
+ENDPROC
+
+REM the name of the task that owns a window (or icon bar icon)
+DEF FNowner(w%, i%)
+  LOCAL t%, n%, flags%, n$
+  SYS "XWimp_SendMessage", 19, b%, w%, i% TO , , t% ;flags%
+  IF flags% AND 1 THEN = ""
+  SYS "XTaskManager_TaskNameFromHandle", t% TO n% ;flags%
+  IF flags% AND 1 THEN = ""
+  WHILE ?n% >= 32 : n$ += CHR$?n% : n% += 1 : ENDWHILE
+= n$
+
+DEF PROCgive(p$, w%, i%, x%, y%, filer%)
+  LOCAL t%, load%, len%, type%, leaf$, flags%
+  SYS "XOS_File", 17, p$ TO t%, , load%, , len% ;flags%
+  IF flags% AND 1 THEN PROClog("give " + p$ + ": " + FNerr(t%)) ELSE PROClog("give " + p$ + ": object type " + STR$t%)
+  IF (flags% AND 1) OR t% = 0 THEN ENDPROC
+  leaf$ = MID$(p$, FNlastdot(p$) + 1)
+  IF t% = 2 OR t% = 3 THEN
+    IF LEFT$(leaf$, 1) = "!" THEN type% = &2000 ELSE type% = &1000
+    len% = 0
+  ELSE
+    IF (load% AND &FFF00000) = &FFF00000 THEN type% = (load% >> 8) AND &FFF ELSE type% = &FFD
+  ENDIF
+  b%!12 = 0
+  b%!20 = w% : b%!24 = i% : b%!28 = x% : b%!32 = y%
+  b%!36 = len% : b%!40 = type%
+  IF filer% THEN
+    b%!16 = 1 : REM Message_DataSave, with the leaf name
+    $(b% + 44) = leaf$ : b%?(44 + LEN leaf$) = 0
+    b%!0 = (44 + LEN leaf$ + 4) AND NOT 3
+    SYS "XWimp_SendMessage", 17, b%, w%, i%
+    IF pend% <= 63 THEN pend_ref%(pend%) = b%!8 : pend_src$(pend%) = p$ : pend_made%(pend%) = made% : pend% += 1
+  ELSE
+    b%!16 = 3 : REM Message_DataLoad, with the file's own path
+    $(b% + 44) = p$ : b%?(44 + LEN p$) = 0
+    b%!0 = (44 + LEN p$ + 4) AND NOT 3
+    SYS "XWimp_SendMessage", 18, b%, w%, i%
+  ENDIF
+ENDPROC
+
+REM a Filer window's answer to DataSave: copy the file into its directory
+DEF FNcopied
+  LOCAL j%, k%, d$, i%, e%
+  FOR j% = 0 TO pend% - 1
+    IF pend_ref%(j%) = b%!12 THEN
+      d$ = "" : i% = 44
+      WHILE b%?i% >= 32 AND i% < 255 : d$ += CHR$(b%?i%) : i% += 1 : ENDWHILE
+      d$ = LEFT$(d$, FNlastdot(d$) - 1)
+      REM never into the directory it's in: a copy onto itself empties or
+      REM cuts short the file it reads (a 25 GB file dragged out and back
+      REM was left 4 GB, 24 November 2026)
+      IF FNsamedir(LEFT$(pend_src$(j%), FNlastdot(pend_src$(j%)) - 1), d$) THEN
+        PROClog("not copied: " + pend_src$(j%) + " is in " + d$ + " already")
+      ELSE
+        PROClog("copy to " + d$)
+        IF pend_made%(j%) THEN pend_src$(j%) = FNfree(pend_src$(j%), d$)
+        k% = NOT FNfiler_copy(pend_src$(j%), d$)
+        IF k% THEN PROClog("Filer_Action not started: plain Copy")
+        IF k% THEN SYS "XOS_CLI", "Copy " + pend_src$(j%) + " " + d$ + "." + MID$(pend_src$(j%), FNlastdot(pend_src$(j%)) + 1) + " RF~C~V"
+      ENDIF
+      pend_ref%(j%) = pend_ref%(pend% - 1) : pend_src$(j%) = pend_src$(pend% - 1) : pend_made%(j%) = pend_made%(pend% - 1)
+      pend% -= 1
+      = TRUE
+    ENDIF
+  NEXT
+= FALSE
+
+REM a copy as the Filer makes one: a Filer_Action task, told the source
+REM directory (Message_FilerSelectionDirectory), the leaf name
+REM (Message_FilerAddSelection) and then to copy (Message_FilerAction:
+REM copy, verbose, into the destination directory)
+DEF FNfiler_copy(src$, d$)
+  LOCAL fa%, k%, l%
+  SYS "XWimp_StartTask", "Filer_Action" TO fa% ;k%
+  IF (k% AND 1) OR fa% = 0 THEN = FALSE
+  l% = FNlastdot(src$)
+  PROCfa_msg(fa%, &403, LEFT$(src$, l% - 1), 0)
+  PROCfa_msg(fa%, &404, MID$(src$, l% + 1), 0)
+  b%!20 = 0 : b%!24 = 1
+  PROCfa_msg(fa%, &405, d$, 8)
+= TRUE
+
+DEF PROCfa_msg(t%, act%, d$, at%)
+  b%!12 = 0 : b%!16 = act%
+  $(b% + 20 + at%) = d$ : b%?(20 + at% + LEN d$) = 0
+  b%!0 = (20 + at% + LEN d$ + 4) AND NOT 3
+  SYS "Wimp_SendMessage", 17, b%, t%
+ENDPROC
+
+REM a name RoMac made up (Link, Text, Image) that is taken in the
+REM destination: the made file renamed to the first free name, Name1,
+REM Name2 ..., so nothing there is replaced. Gives the file's path.
+DEF FNfree(src$, d$)
+  LOCAL l%, leaf$, new$, n%
+  l% = FNlastdot(src$)
+  leaf$ = MID$(src$, l% + 1)
+  IF NOT FNthere(d$ + "." + leaf$) THEN = src$
+  REPEAT
+    n% += 1
+    new$ = LEFT$(leaf$, 40) + STR$n%
+  UNTIL NOT FNthere(d$ + "." + new$) AND NOT FNthere(LEFT$(src$, l%) + new$)
+  SYS "XOS_FSControl", 25, src$, LEFT$(src$, l%) + new$
+= LEFT$(src$, l%) + new$
+
+REM two directories the same, as their canonical names (any case)
+DEF FNsamedir(a$, b$)
+= FNupper(FNcanon(a$)) = FNupper(FNcanon(b$))
+
+DEF FNcanon(p$)
+  LOCAL flags%
+  SYS "XOS_FSControl", 37, p$, c%, 0, 0, 1024 TO ;flags%
+  IF flags% AND 1 THEN = p$
+= FNstr(c%)
+
+DEF FNupper(s$)
+  LOCAL i%, k%
+  FOR i% = 1 TO LEN s$
+    k% = ASC MID$(s$, i%, 1)
+    IF k% >= 97 AND k% <= 122 THEN MID$(s$, i%, 1) = CHR$(k% - 32)
+  NEXT
+= s$
+
+DEF FNthere(f$)
+  LOCAL t%, flags%
+  SYS "XOS_File", 17, f$ TO t% ;flags%
+  IF flags% AND 1 THEN = FALSE
+= t% <> 0
+
+DEF FNerr(e%)
+  LOCAL m$
+  e% += 4
+  WHILE ?e% >= 32 : m$ += CHR$?e% : e% += 1 : ENDWHILE
+= m$
+
+DEF FNlastdot(p$)
+  LOCAL i%, d%
+  FOR i% = 1 TO LEN p$
+    IF MID$(p$, i%, 1) = "." THEN d% = i%
+  NEXT
+= d%
+
+REM ---- the clipboard ----
+
+REM the Mac's clipboard changed: it's now RISC OS's
+DEF PROCclaim
+  b%!0 = 24 : b%!12 = 0 : b%!16 = 15 : b%!20 = 4
+  SYS "Wimp_SendMessage", 17, b%, 0
+  own% = TRUE
+ENDPROC
+
+DEF PROCmessage
+  CASE b%!16 OF
+    WHEN 0 : quit% = TRUE
+    WHEN 15 : REM another program claimed the clipboard: fetch it for the Mac
+      IF b%!4 <> task% AND (b%!20 AND 4) <> 0 THEN own% = FALSE : PROCfetch
+    WHEN 16 : REM a paste, while the clipboard is the Mac's
+      IF own% AND (b%!36 AND 4) <> 0 THEN PROCoffer
+    WHEN 1 : REM the clipboard's owner offers it, or a save box is dragged out
+      IF dragging% AND b%!20 = dwin% THEN PROCdragout_save ELSE IF b%!12 = req_ref% THEN PROCaccept
+    WHEN 2 : REM where to save the Mac's clipboard, or a dropped file
+      IF b%!12 = save_ref% THEN PROCdeliver ELSE done% = FNcopied
+    WHEN 3 : REM the clipboard has been saved for the Mac, or a drag out
+      IF dragging% AND b%!20 = dwin% THEN PROCdragout_load ELSE IF b%!12 = ack_ref% THEN PROCreceived
+  ENDCASE
+ENDPROC
+
+REM RISC OS to the Mac: Message_DataRequest for the clipboard as text
+DEF PROCfetch
+  b%!0 = 48 : b%!12 = 0 : b%!16 = 16
+  b%!20 = win% : b%!24 = 0 : b%!28 = 0 : b%!32 = 0 : b%!36 = 4
+  b%!40 = &FFF : b%!44 = -1
+  SYS "Wimp_SendMessage", 17, b%, 0
+  req_ref% = b%!8
+ENDPROC
+
+DEF PROCaccept
+  LOCAL p$, from%
+  from% = b%!4
+  IF b%!40 <> &FFF THEN ENDPROC
+  p$ = dir$ + "clip-ro"
+  b%!12 = b%!8 : b%!16 = 2 : b%!36 = -1
+  $(b% + 44) = p$ : b%?(44 + LEN p$) = 0
+  b%!0 = (44 + LEN p$ + 4) AND NOT 3
+  SYS "Wimp_SendMessage", 17, b%, from%
+  ack_ref% = b%!8
+ENDPROC
+
+DEF PROCreceived
+  LOCAL from%, f%
+  from% = b%!4
+  b%!12 = b%!8 : b%!16 = 4
+  SYS "Wimp_SendMessage", 17, b%, from%
+  ack_ref% = -1
+  f% = OPENOUT(dir$ + "clip-ro-new")
+  IF f% THEN CLOSE#f%
+ENDPROC
+
+REM the Mac to RISC OS: Message_DataSave in answer to a paste. Text, or an
+REM image as a sprite (&FF9) or a PNG (&B60): the first of the types the
+REM program lists that the clipboard has, else its own first choice
+DEF PROCoffer
+  LOCAL from%, t%, len%, i%, ty%, txt%, spr%, png%
+  from% = b%!4
+  txt% = FNexists(dir$ + "clip-mac") : spr% = FNexists(dir$ + "clip-mac-spr") : png% = FNexists(dir$ + "clip-mac-png")
+  clip_type% = -1
+  i% = 40
+  WHILE clip_type% = -1 AND b%!i% <> -1 AND i% < 236
+    ty% = b%!i%
+    IF ty% = &FFF AND txt% THEN clip_type% = ty%
+    IF ty% = &FF9 AND spr% THEN clip_type% = ty%
+    IF ty% = &B60 AND png% THEN clip_type% = ty%
+    i% += 4
+  ENDWHILE
+  IF clip_type% = -1 THEN
+    IF txt% THEN clip_type% = &FFF ELSE IF spr% THEN clip_type% = &FF9 ELSE IF png% THEN clip_type% = &B60
+  ENDIF
+  CASE clip_type% OF
+    WHEN &FFF : clip_src$ = dir$ + "clip-mac"
+    WHEN &FF9 : clip_src$ = dir$ + "clip-mac-spr"
+    WHEN &B60 : clip_src$ = dir$ + "clip-mac-png"
+    OTHERWISE : ENDPROC
+  ENDCASE
+  PROClog("paste: offered as &" + STR$~clip_type%)
+  SYS "XOS_File", 17, clip_src$ TO t%, , , , len%
+  IF t% <> 1 THEN ENDPROC
+  b%!12 = b%!8 : b%!16 = 1
+  b%!36 = len% : b%!40 = clip_type%
+  $(b% + 44) = "MacClip" : b%?51 = 0
+  b%!0 = 52
+  SYS "Wimp_SendMessage", 17, b%, from%
+  save_ref% = b%!8
+ENDPROC
+
+DEF PROCdeliver
+  LOCAL from%, p$, len%, i%
+  from% = b%!4
+  p$ = ""
+  i% = 44
+  WHILE b%?i% >= 32 AND i% < 300
+    p$ += CHR$(b%?i%)
+    i% += 1
+  ENDWHILE
+  OSCLI("Copy " + clip_src$ + " " + p$ + " ~CF~V")
+  SYS "XOS_File", 18, p$, clip_type%
+  SYS "XOS_File", 17, p$ TO , , , , len%
+  b%!12 = b%!8 : b%!16 = 3
+  b%!36 = len% : b%!40 = clip_type%
+  SYS "Wimp_SendMessage", 18, b%, from%
+  save_ref% = -1
+ENDPROC
+
+REM ---- drags out of RISC OS onto the Mac ----
+REM A drag left RoMac's window: a window of this task under the pointer
+REM (which RISC OS keeps at the screen's edge), then RoMac lets the button
+REM go. A Filer drag gives Message_DataLoad for each object, copied into
+REM out.N; a save box gives Message_DataSave, answered with a path in
+REM out.N (estimated size -1: the program doesn't take it as saved there).
+REM Names get the Mac's extension for their type (MimeMap).
+
+DEF PROCdragout_open
+  LOCAL f%, x%, y%, sw%, sh%, e%
+  f% = OPENIN(dir$ + "dragout")
+  out$ = ""
+  IF f% THEN out$ = GET$#f% : CLOSE#f%
+  SYS "XOS_File", 6, dir$ + "dragout"
+  IF out$ = "" THEN ENDPROC
+  IF NOT drag_ok% THEN PROCtouch("dragout-no") : drag_ok% = TRUE : ENDPROC
+  out$ = dir$ + "out." + out$
+  SYS "XOS_File", 6, dir$ + "dragout-src"
+  SYS "XOS_File", 8, dir$ + "out"
+  SYS "XOS_File", 8, out$
+  SYS "Wimp_GetPointerInfo", , b%
+  x% = b%!0 : y% = b%!4
+  SYS "OS_ReadModeVariable", -1, 4 TO , , e% : SYS "OS_ReadModeVariable", -1, 11 TO , , sw%
+  sw% = (sw% + 1) << e%
+  SYS "OS_ReadModeVariable", -1, 5 TO , , e% : SYS "OS_ReadModeVariable", -1, 12 TO , , sh%
+  sh% = (sh% + 1) << e%
+  REM the pointer left the screen with the Mac's, unless the drag holds it
+  REM in a box of its own (a Filer's selection box, inside its window): an
+  REM object's drag can go anywhere, so that isn't one
+  IF x% > 24 AND y% > 24 AND x% < sw% - 24 AND y% < sh% - 24 THEN
+    PROClog("dragout: pointer held at " + STR$x% + "," + STR$y% + ": not an object")
+    PROCtouch("dragout-no")
+    ENDPROC
+  ENDIF
+  x% -= 32 : y% -= 32
+  IF x% < 0 THEN x% = 0
+  IF y% < 0 THEN y% = 0
+  IF x% > sw% - 64 THEN x% = sw% - 64
+  IF y% > sh% - 64 THEN y% = sh% - 64
+  b%!0 = dwin% : b%!4 = x% : b%!8 = y% : b%!12 = x% + 64 : b%!16 = y% + 64
+  b%!20 = 0 : b%!24 = 0 : b%!28 = -1
+  SYS "Wimp_OpenWindow", , b%
+  dragging% = TRUE : got% = 0 : saving% = 0
+  SYS "OS_ReadMonotonicTime" TO drag_t%
+  last_t% = drag_t%
+  PROCtouch("dragout-open")
+  PROClog("dragout: open at " + STR$b%!4 + "," + STR$b%!8 + " into " + out$)
+ENDPROC
+
+REM a button went down in RoMac's window: can what's under the pointer
+REM be dragged out? A window's work area or icons can (a Filer window draws
+REM its objects in its work area, so a selection box there is let go at the
+REM edge too, and gives nothing); its title bar, scroll bars, size and
+REM other tool icons (a move, a resize, a scroll) can't, nor the bare
+REM desktop: those drags stay in RISC OS, at the window's edge.
+DEF PROCdragstart
+  SYS "XOS_File", 6, dir$ + "dragstart"
+  SYS "Wimp_GetPointerInfo", , b%
+  drag_ok% = b%!16 >= -1 AND b%!12 <> -1
+  PROClog("dragstart: window " + STR$~b%!12 + " icon " + STR$b%!16 + " of " + FNowner(b%!12, b%!16))
+  IF drag_ok% THEN PROCtouch("drag-ok") ELSE PROCtouch("drag-no")
+ENDPROC
+
+REM done once things stop coming (or nothing came)
+DEF PROCdragout_wait
+  LOCAL now%, f%
+  IF FNexists(dir$ + "dragout-cancel") THEN
+    REM RoMac saw a selection box: it goes on in RISC OS
+    SYS "XOS_File", 6, dir$ + "dragout-cancel"
+    dragging% = FALSE
+    b%!0 = dwin%
+    SYS "Wimp_CloseWindow", , b%
+    PROClog("dragout: cancelled (a selection box)")
+    ENDPROC
+  ENDIF
+  SYS "OS_ReadMonotonicTime" TO now%
+  IF saving% > 0 AND now% - last_t% < 500 THEN ENDPROC
+  IF got% > 0 AND now% - last_t% < 20 THEN ENDPROC
+  IF got% = 0 AND saving% = 0 AND now% - drag_t% < 100 THEN ENDPROC
+  dragging% = FALSE
+  b%!0 = dwin%
+  SYS "Wimp_CloseWindow", , b%
+  PROClog("dragout: " + STR$got% + " for the Mac")
+  PROCtouch("dragout-done")
+ENDPROC
+
+DEF PROCput(n$, s$)
+  LOCAL f%
+  f% = OPENOUT(dir$ + n$)
+  IF f% = 0 THEN ENDPROC
+  BPUT#f%, s$
+  CLOSE#f%
+ENDPROC
+
+DEF PROCtouch(n$)
+  LOCAL f%
+  f% = OPENOUT(dir$ + n$)
+  IF f% THEN CLOSE#f%
+ENDPROC
+
+REM a program's save box dropped on the window: where to save it
+DEF PROCdragout_save
+  LOCAL from%, p$
+  from% = b%!4
+  p$ = out$ + "." + FNmacname(FNstr(b% + 44), b%!40)
+  PROClog("dragout: save to " + p$)
+  b%!12 = b%!8 : b%!16 = 2 : b%!36 = -1
+  $(b% + 44) = p$ : b%?(44 + LEN p$) = 0
+  b%!0 = (44 + LEN p$ + 4) AND NOT 3
+  SYS "Wimp_SendMessage", 17, b%, from%
+  saving% += 1
+  SYS "OS_ReadMonotonicTime" TO last_t%
+ENDPROC
+
+REM an object dropped on the window (a Filer's, or one just saved there)
+DEF PROCdragout_load
+  LOCAL from%, p$, type%, d$, flags%
+  from% = b%!4 : p$ = FNstr(b% + 44) : type% = b%!40
+  IF LEFT$(p$, LEN out$ + 1) = out$ + "." THEN
+    saving% -= 1 : IF saving% < 0 THEN saving% = 0
+  ELSE
+    REM a folder, or a file with an extension, on IXFS: the host gives its
+    REM own file (no copy: RISC OS's copy stops at 4 GB); others are copied
+    REM into out.N, named with the host's extension for their type
+    IF LEFT$(p$, 5) = "IXFS:" AND (type% >= &1000 OR INSTR(MID$(p$, FNlastdot(p$) + 1), "/") > 0) THEN
+      PROClog("dragout: " + p$ + " as itself")
+      PROCsrc("=" + p$)
+    ELSE
+      d$ = out$ + "." + FNmacname(MID$(p$, FNlastdot(p$) + 1), type%)
+      PROClog("dragout: copy " + p$ + " to " + d$)
+      SYS "XOS_CLI", "Copy " + p$ + " " + d$ + " RF~C~V~P" TO ;flags%
+      IF flags% AND 1 THEN PROClog("dragout: copy failed")
+      PROCsrc("+" + p$)
+    ENDIF
+  ENDIF
+  got% += 1
+  b%!12 = b%!8 : b%!16 = 4
+  SYS "Wimp_SendMessage", 17, b%, from%
+  SYS "OS_ReadMonotonicTime" TO last_t%
+ENDPROC
+
+REM a line on the end of dragout-src
+DEF PROCsrc(l$)
+  LOCAL f%
+  f% = OPENUP(dir$ + "dragout-src")
+  IF f% = 0 THEN f% = OPENOUT(dir$ + "dragout-src")
+  IF f% = 0 THEN ENDPROC
+  PTR#f% = EXT#f%
+  BPUT#f%, l$
+  CLOSE#f%
+ENDPROC
+
+DEF FNstr(a%)
+  LOCAL s$
+  WHILE ?a% >= 32 AND LEN s$ < 250 : s$ += CHR$?a% : a% += 1 : ENDWHILE
+= s$
+
+REM a leaf name with the Mac's extension for its type, if it hasn't one
+DEF FNmacname(l$, type%)
+  LOCAL flags%, e$
+  IF INSTR(l$, "/") OR type% >= &1000 OR type% = &FFD THEN = l$
+  SYS "XMimeMap_Translate", 0, type%, 3, b% + 512 TO ;flags%
+  IF flags% AND 1 THEN = l$
+  e$ = FNstr(b% + 512)
+  IF e$ = "" THEN = l$
+= l$ + "/" + e$
+
+REM ---- Alt+Menu on a Filer window: this task's menu for its folder ----
+REM A post-filter on the Filer's Wimp_Poll (FilterManager): a Menu click
+REM with Alt held, not on the icon bar, is taken from the Filer (R0 = -1)
+REM and its pointer and window go in a block in the RMA, whose first word
+REM it sets: this task looks at it at each null poll (every 0.1 s; as a
+REM poll word, Wimp_PollIdle's reason 13 never came). Workspace: +0 the
+REM word, +4 x, +8 y, +12 window; the code at +32; its name at +200.
+
+DEF PROCfilter_on
+  LOCAL k%, pass%, fout%
+  filt% = 0 : filer_task% = FNtask("Filer")
+  IF filer_task% = 0 THEN PROClog("here: no Filer task") : ENDPROC
+  SYS "XOS_Module", 6, , , 256 TO , , filt% ;k%
+  IF k% AND 1 THEN filt% = 0 : ENDPROC
+  !filt% = 0
+  fout% = filt% + 32 : REM (a forward label: in range on the first pass)
+  FOR pass% = 0 TO 2 STEP 2
+    P% = filt% + 32
+    [OPT pass%
+    CMP R0, #6                  ; Mouse_Click only
+    MOVNE PC, R14
+    STMFD R13!, {R1-R4, R14}    ; (the FilterManager needs R2 kept)
+    MOV R4, R1
+    LDR R3, [R4, #8]
+    CMP R3, #2                  ; Menu
+    BNE fout%
+    LDR R3, [R4, #12]
+    CMN R3, #2                  ; not the icon bar
+    BEQ fout%
+    MOV R0, #129                ; Alt held, as INKEY(-3)
+    MOV R1, #&FD
+    MOV R2, #&FF
+    SWI "XOS_Byte"
+    CMP R1, #&FF
+    MOV R0, #6
+    BNE fout%
+    LDR R3, [R4, #0]
+    STR R3, [R12, #4]
+    LDR R3, [R4, #4]
+    STR R3, [R12, #8]
+    LDR R3, [R4, #12]
+    STR R3, [R12, #12]
+    MOV R3, #1
+    STR R3, [R12]
+    MVN R0, #0                  ; taken from the Filer
+    .fout%
+    LDMFD R13!, {R1-R4, PC}
+    ]
+  NEXT
+  $(filt% + 200) = name$ + " Here"
+  SYS "XOS_SynchroniseCodeAreas", 1, filt%, filt% + 255
+  SYS "XFilter_RegisterPostFilter", filt% + 200, filt% + 32, filt%, filer_task%, NOT (1 << 6) TO ;k%
+  IF k% AND 1 THEN
+    PROClog("here: no filter (FilterManager)")
+    SYS "XOS_Module", 7, , filt% : filt% = 0
+    ENDPROC
+  ENDIF
+  PROClog("here: filter on the Filer (task " + STR$~filer_task% + ")")
+ENDPROC
+
+DEF PROCfilter_off
+  IF filt% = 0 THEN ENDPROC
+  SYS "XFilter_DeRegisterPostFilter", filt% + 200, filt% + 32, filt%, filer_task%, NOT (1 << 6)
+  SYS "XOS_Module", 7, , filt%
+  filt% = 0
+ENDPROC
+
+REM a task's handle, from its name (0: not running)
+DEF FNtask(n$)
+  LOCAL r%, e%, h%, flags%
+  r% = 0 : h% = 0
+  REPEAT
+    SYS "XTaskManager_EnumerateTasks", r%, c%, 16 TO r%, e% ;flags%
+    IF flags% AND 1 THEN = 0
+    IF e% > c% THEN IF FNstr(c%!4) = n$ THEN h% = !c%
+  UNTIL r% < 0 OR h% <> 0
+= h%
+
+REM the filter took an Alt+Menu click: the menu, for the window's folder
+DEF PROChere_click
+  LOCAL x%, y%, w%, t$, host%, rish%
+  x% = filt%!4 : y% = filt%!8 : w% = filt%!12 : !filt% = 0
+  t$ = FNtitle(w%) : here_title$ = t$
+  here_path$ = FNixfs(FNcanon(t$))
+  host% = LEFT$(here_path$, 6) = "IXFS:$"
+  rish_dir$ = FNrish
+  rish% = host% AND rish_dir$ <> ""
+  PROClog("here: " + t$ + " (" + here_path$ + ")")
+  IF name$ = "RoWin" THEN
+    PROCmenu("Show in Explorer", "Copy Windows path", host%, rish%)
+  ELSE
+    PROCmenu("Show in Finder", "Copy Mac path", host%, rish%)
+  ENDIF
+  REM where the Filer puts its own menu: the pointer on the bottom of the title
+  SYS "Wimp_CreateMenu", , hmenu%, x% - 64, y%
+  menu_open% = TRUE
+ENDPROC
+
+REM the menu: title the task's name, five items, written in htext%;
+REM shaded where the folder isn't one of the host's (or RiSH isn't there),
+REM but Copy RISC OS path
+DEF PROCmenu(a$, b$, host%, rish%)
+  LOCAL i%, t%, l%, w%, it$
+  $hmenu% = name$
+  hmenu%?12 = 7 : hmenu%?13 = 2 : hmenu%?14 = 7 : hmenu%?15 = 0
+  hmenu%!20 = 44 : hmenu%!24 = 0
+  t% = htext% : w% = 0
+  FOR i% = 0 TO 4
+    CASE i% OF
+      WHEN 0 : it$ = a$
+      WHEN 1 : it$ = b$
+      WHEN 2 : it$ = "Copy RISC OS path"
+      WHEN 3 : it$ = "Open Terminal here"
+      WHEN 4 : it$ = "Open RiSH here"
+    ENDCASE
+    IF LEN it$ > w% THEN w% = LEN it$
+    $t% = it$ : t%?(LEN it$) = 0
+    l% = hmenu% + 28 + 24 * i%
+    l%!0 = 0 : IF i% = 4 THEN l%!0 = &80
+    l%!4 = -1
+    l%!8 = &07000121
+    IF (NOT host% AND i% <> 2) OR (i% = 4 AND NOT rish%) THEN l%!8 = l%!8 OR (1 << 22)
+    l%!12 = t% : l%!16 = -1 : l%!20 = LEN it$ + 1
+    t% += LEN it$ + 1
+  NEXT
+  hmenu%!16 = w% * 16 + 16
+ENDPROC
+
+DEF PROChere_choice
+  LOCAL a$, p$
+  IF NOT menu_open% THEN ENDPROC
+  menu_open% = FALSE
+  CASE b%!0 OF
+    WHEN 0 : a$ = "show"
+    WHEN 1 : a$ = "copy"
+    WHEN 2 : a$ = "rocopy"
+    WHEN 3 : a$ = "terminal"
+    WHEN 4 : a$ = "rish"
+    OTHERWISE : ENDPROC
+  ENDCASE
+  IF a$ = "rocopy" THEN p$ = here_title$ ELSE p$ = here_path$
+  PROClog("here: " + a$ + " " + p$)
+  PROCput("here", a$ + CHR$10 + p$)
+  IF a$ = "rish" THEN SYS "OS_ReadMonotonicTime" TO rish_wait%
+ENDPROC
+
+REM RiSH: once RoMac has taken "here" (it starts the next terminal's shell
+REM in the folder), or after 3 s, a terminal: a click on RiSH's icon bar
+REM icon, as Select there opens another; or, not running, RiSH started
+DEF PROCrish_wait
+  LOCAL now%, i%, k%, done%
+  SYS "OS_ReadMonotonicTime" TO now%
+  IF FNexists(dir$ + "here") AND now% - rish_wait% < 300 THEN ENDPROC
+  rish_wait% = 0
+  FOR i% = 0 TO 255
+    IF NOT done% THEN
+      b%!0 = -2 : b%!4 = i%
+      SYS "XWimp_GetIconState", , b% TO ;k%
+      IF (k% AND 1) = 0 THEN
+        IF (b%!24 AND (1 << 23)) = 0 THEN
+          IF FNowner(-2, i%) = "RiSH" THEN
+            SYS "Wimp_GetPointerInfo", , c%
+            c%!8 = 4 : c%!12 = -2 : c%!16 = i%
+            SYS "Wimp_SendMessage", 6, c%, -2, i%
+            done% = TRUE
+          ENDIF
+        ENDIF
+      ENDIF
+    ENDIF
+  NEXT
+  IF done% THEN PROClog("here: RiSH's icon clicked") : ENDPROC
+  PROClog("here: RiSH started")
+  SYS "XOS_CLI", "Filer_Run " + rish_dir$
+ENDPROC
+
+REM a window's title (a Filer window's is its directory), "" if none
+DEF FNtitle(w%)
+  LOCAL k%
+  !c% = w%
+  SYS "XWimp_GetWindowInfo", , c% OR 1 TO ;k%
+  IF k% AND 1 THEN = ""
+  IF (c%!60 AND &100) = 0 THEN = FNstr(c% + 76)
+= FNstr(c%!76)
+
+REM IXFS::disc.$.a.b as IXFS:$.a.b (others as they are)
+DEF FNixfs(p$)
+  LOCAL i%
+  IF LEFT$(p$, 6) <> "IXFS::" THEN = p$
+  i% = INSTR(p$, ".$")
+  IF i% = 0 THEN = p$
+= "IXFS:" + MID$(p$, i% + 1)
+
+REM RiSH: where the Filer has seen it (RiSH$Dir), else HardDisc4's Apps
+REM (beside !Boot); "" if neither
+DEF FNrish
+  LOCAL r$, t%, k%
+  r$ = FNvar("RiSH$Dir")
+  IF r$ = "" THEN
+    r$ = FNvar("Boot$Dir")
+    IF r$ <> "" THEN r$ = LEFT$(r$, FNlastdot(r$)) + "Apps.!RiSH"
+  ENDIF
+  IF r$ = "" THEN = ""
+  SYS "XOS_File", 17, r$ TO t% ;k%
+  IF (k% AND 1) OR (t% <> 2 AND t% <> 3) THEN = ""
+= r$

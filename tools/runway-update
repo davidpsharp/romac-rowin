@@ -1,0 +1,441 @@
+#!/bin/sh
+# runway-update
+# Part of RoMac and RoWin, RISC OS on macOS and Windows: https://davidsharp.com/romac-rowin
+# Copyright (c) 2026, David Sharp. BSD 2-Clause licence, see LICENSE.
+#
+# Configure's Updates on macOS: RISC OS on Linux's own packages (the
+# riscos-rolpkg repository) without apt or dpkg.
+#
+#   runway-update DATA info [--fetch]   versions installed and available, in
+#                                    rol-info's sections (@installed ...)
+#   runway-update DATA check            fetch the package lists, then info
+#   runway-update DATA install          install everything newer, then info
+#   runway-update DATA rollback VERSION put that riscos-rom back, then info
+#   runway-update DATA adopt RES        take RES's (the app's) RISCOS.IMG and
+#                                    NativeSupport where they are newer than
+#                                    what's installed (tools/romac)
+#
+# DATA is romac's folder: RISCOS.IMG, native/, hd4/ (HardDisc4), and
+# updates/, this script's: installed (PACKAGE VERSION [WHEN, UTC] lines, from
+# DATA/versions at first), lists/ (the package lists and changes.txt from
+# the last check), files/ (each package's files, for the next update),
+# rollback/ (the RISC OS replaced last) and root/ (a stand-in for Linux's
+# /, for riscos-harddisc's postinst and its helpers).
+#
+# Runway's Mac commands (engine/mac/cmd.c) run this for Updates' apt-get
+# commands and "@info", so Configure's own Updates window works.
+#
+# What each package gives the Mac (the rest is Linux's own):
+#   riscos-rom       /opt/riscos/RISCOS.IMG -> DATA/RISCOS.IMG
+#   riscos-support   /opt/riscos/NativeSupport,ffa and NativeBoot,feb ->
+#                    DATA/native (nothing else is unpacked)
+#   riscos-harddisc  /riscos/HardDisc4 -> DATA/hd4, then its postinst
+# Kernels and Debian's packages have no part here.
+#
+# Tested releases (Andy's agreement, 2026-11-18): RoMac offers only the
+# versions it has been tested with, listed as "PACKAGE VERSION SHA256 [URL]"
+# lines in tested-releases. Andy's repository keeps only the newest two of
+# each package, so URL is RoMac's own copy (github.com/davidpsharp/romac-packages,
+# public), used once the repository no longer has it (checked against the same
+# SHA-256): the .deb itself, or just the part RoMac uses (a ROM image NAME.IMG, a
+# zip of native/NativeSupport,ffa and NativeBoot,feb, or a zip of hd4/, the
+# HardDisc4), as for the baseline from before the packages were kept. The app ships one (copied by romac to
+# updates/tested); each check also fetches the latest from RoMac's
+# packages repository ($PINS_URL) into lists/tested, which wins when there. Only a
+# package's tested version is offered (never one between), and its .deb must
+# have the tested SHA-256. With updates/allow-untested (romac makes it from
+# the AllowUntestedUpdates setting or RUNWAY_ALLOW_UNTESTED=1), or with no
+# list at all, the newest is offered, as before.
+#
+set -u
+umask 022
+REPO=${ROL_REPO:-https://adyoull.github.io/riscos-rolpkg}
+PINS_URL=${RUNWAY_PINS_URL:-https://raw.githubusercontent.com/davidpsharp/romac-packages/main/tested-releases}
+PKGS="riscos-rom riscos-support riscos-harddisc"
+D=${1:?DATA}
+cmd=${2:?command}
+U=$D/updates
+L=$U/lists
+mkdir -p "$U" "$L" "$U/files" "$U/rollback"
+[ -f "$U/installed" ] || { [ -f "$D/versions" ] && cp "$D/versions" "$U/installed"; } || : > "$U/installed"
+
+# Debian's version order (deb-version(7)): -1, 0 or 1
+vcmp() {
+	awk -v a="$1" -v b="$2" '
+	function ord(c) {
+		if (c == "~") return -1
+		if (c ~ /[0-9]/) return 0
+		if (c == "") return 0
+		if (c ~ /[A-Za-z]/) return index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", c) + 64
+		return index("+-.:", c) + 256
+	}
+	function part(x, y,   cx, cy, nx, ny) {
+		while (x != "" || y != "") {
+			while ((x != "" && substr(x, 1, 1) !~ /[0-9]/) || (y != "" && substr(y, 1, 1) !~ /[0-9]/)) {
+				cx = (x != "" && substr(x, 1, 1) !~ /[0-9]/) ? substr(x, 1, 1) : ""
+				cy = (y != "" && substr(y, 1, 1) !~ /[0-9]/) ? substr(y, 1, 1) : ""
+				if (ord(cx) != ord(cy)) return ord(cx) < ord(cy) ? -1 : 1
+				if (cx != "") x = substr(x, 2)
+				if (cy != "") y = substr(y, 2)
+			}
+			match(x, /^[0-9]*/); nx = substr(x, 1, RLENGTH) + 0; x = substr(x, RLENGTH + 1)
+			match(y, /^[0-9]*/); ny = substr(y, 1, RLENGTH) + 0; y = substr(y, RLENGTH + 1)
+			if (nx != ny) return nx < ny ? -1 : 1
+		}
+		return 0
+	}
+	function split3(v, r,   i) {
+		r["e"] = 0
+		if ((i = index(v, ":")) > 0) { r["e"] = substr(v, 1, i - 1) + 0; v = substr(v, i + 1) }
+		r["r"] = ""
+		if (match(v, /-[^-]*$/)) { r["r"] = substr(v, RSTART + 1); v = substr(v, 1, RSTART - 1) }
+		r["u"] = v
+	}
+	BEGIN {
+		split3(a, A); split3(b, B)
+		if (A["e"] != B["e"]) { print (A["e"] < B["e"] ? -1 : 1); exit }
+		c = part(A["u"], B["u"]); if (c) { print c; exit }
+		print part(A["r"], B["r"])
+	}'
+}
+
+installed() { awk -v p="$1" '$1 == p { print $2 }' "$U/installed"; }
+set_installed() {
+	{ awk -v p="$1" '$1 != p' "$U/installed"; echo "$1 $2 $(date -u +%Y-%m-%dT%H:%MZ)"; } > "$U/installed.new" && mv "$U/installed.new" "$U/installed"
+}
+
+# The package lists, as "PACKAGE VERSION ARCH FILENAME SHA256" lines
+avail() {
+	cat "$L"/Packages-* 2>/dev/null | awk '
+		function out() { if (p != "") print p, v, a, f, s; p = "" }
+		/^Package:/ { out(); p = $2 } /^Version:/ { v = $2 } /^Architecture:/ { a = $2 }
+		/^Filename:/ { f = $2 } /^SHA256:/ { s = $2 }
+		/^$/ { out() }
+		END { out() }'
+}
+# the tested releases in force: the fetched list, else the app's; none when
+# untested updates are allowed
+pins() {
+	[ -f "$U/allow-untested" ] && return 0
+	if [ -s "$L/tested" ]; then f=$L/tested; elif [ -s "$U/tested" ]; then f=$U/tested; else return 0; fi
+	grep -v '^#' "$f"
+}
+pinned() { pins | awk -v p="$1" '$1 == p { print $2; exit }'; }
+pinned_sha() { pins | awk -v p="$1" -v v="$2" '$1 == p && $2 == v { print $3; exit }'; }
+pinned_url() { pins | awk -v p="$1" -v v="$2" '$1 == p && $2 == v { print $4; exit }'; }
+pinning() { [ -n "$(pins)" ]; }
+
+newest() {
+	if pinning; then
+		# only the tested version, and only once the repository has it
+		t=$(pinned "$1")
+		[ -n "$t" ] || return 0
+		if [ -n "$(pinned_url "$1" "$t")" ]; then echo "$t"; else
+			avail | awk -v p="$1" -v v="$t" '$1 == p && $2 == v { print v; exit }'; fi
+		return 0
+	fi
+	best=""
+	for v in $(avail | awk -v p="$1" '$1 == p { print $2 }'); do
+		if [ -z "$best" ] || [ "$(vcmp "$v" "$best")" = 1 ]; then best=$v; fi
+	done
+	echo "$best"
+}
+# the package to install, if any: the newest, when newer than installed
+upgrade_to() {
+	n=$(newest "$1"); i=$(installed "$1")
+	[ -n "$n" ] || return 0
+	if [ -z "$i" ] || [ "$(vcmp "$n" "$i")" = 1 ]; then echo "$n"; fi
+}
+
+info() {
+	echo "@machine"
+	echo "mac"
+	echo "@installed"
+	for p in $PKGS; do i=$(installed "$p"); [ -n "$i" ] && echo "$p $i"; done
+	echo "@upgradable"
+	for p in $PKGS; do
+		n=$(upgrade_to "$p")
+		if [ -n "$n" ]; then
+			ar=$(avail | awk -v p="$p" -v v="$n" '$1 == p && $2 == v { print $3; exit }')
+			echo "$p/rol $n ${ar:-all} [upgradable from: $(installed "$p")]"
+		fi
+	done
+	echo "@rom-versions"
+	# with tested releases: none newer than the tested one
+	t=$(pinned riscos-rom)
+	for v in $(avail | awk '$1 == "riscos-rom" { print $2 }'); do
+		[ -n "$t" ] && [ "$(vcmp "$v" "$t")" = 1 ] && continue
+		echo "$v"
+	done
+	echo "@rollback"
+	[ -f "$U/rollback/version" ] && cat "$U/rollback/version"
+	echo "@checked"
+	if [ -f "$L/checked" ]; then cat "$L/checked"; else echo 0; fi
+	date +%s
+	echo "@changes"
+	if [ -f "$L/changes.txt" ]; then
+		for p in $PKGS; do
+			i=$(installed "$p")
+			[ -n "$i" ] || continue
+			top=$(newest "$p")
+			awk -F '\t' -v p="$p" '$1 == p' "$L/changes.txt" | while IFS='	' read -r pk v d t; do
+				c=$(vcmp "$v" "$i")
+				[ "$c" = -1 ] && continue
+				# not (or not yet) in the repository: nothing to install
+				[ "$c" = 1 ] && { [ -z "$top" ] || [ "$(vcmp "$v" "$top")" = 1 ]; } && continue
+				if [ "$c" = 1 ]; then m=new; else m=now; fi
+				echo "h|$m|$pk|$v|$d"
+				printf '%s\n' "$t" | fold -s -w 200 | sed 's/^/t|/'
+			done
+		done
+	fi
+	echo "@end"
+}
+
+# curl, saying what apt would on failure (Updates looks for these)
+fetch() {
+	out=$1 url=$2
+	if ! curl -fsSL --retry 2 --connect-timeout 20 -o "$out.part" "$url" 2> "$U/curl.err"; then
+		if grep -q 'resolve' "$U/curl.err"; then echo "Err: $url"; echo "  Could not resolve host";
+		else echo "Err: $url"; sed 's/^/  /' "$U/curl.err"; fi
+		rm -f "$out.part"
+		return 1
+	fi
+	mv "$out.part" "$out"
+}
+
+sha_ok() { [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2" ]; }
+
+check() {
+	echo "dlstatus:1:0:Checking $REPO"
+	fetch "$L/InRelease" "$REPO/dists/rol/InRelease" || return 100
+	echo "Get:1 $REPO rol InRelease"
+	n=2
+	for a in all arm64; do
+		echo "dlstatus:$n:$((n * 25)):Package list ($a)"
+		fetch "$L/Packages-$a.new" "$REPO/dists/rol/main/binary-$a/Packages" || return 100
+		want=$(awk -v f="main/binary-$a/Packages" '/^SHA256:/ { s = 1; next } /^[A-Za-z]/ { s = 0 } s && $3 == f { print $1 }' "$L/InRelease")
+		if [ -n "$want" ] && ! sha_ok "$L/Packages-$a.new" "$want"; then
+			echo "E: the package list for $a doesn't match the repository's InRelease"
+			return 100
+		fi
+		mv "$L/Packages-$a.new" "$L/Packages-$a"
+		echo "Get:$n $REPO rol/main $a Packages"
+		n=$((n + 1))
+	done
+	fetch "$L/changes.txt" "$REPO/changes.txt" || true
+	# RoMac's tested releases: kept from the last good fetch if this fails
+	echo "dlstatus:$n:$((n * 25)):RoMac's tested releases"
+	if fetch "$L/tested.new" "$PINS_URL" 2>/dev/null >/dev/null && grep -q '^riscos-' "$L/tested.new"; then
+		mv "$L/tested.new" "$L/tested"
+		echo "Get:$n $PINS_URL"
+	else
+		rm -f "$L/tested.new"
+		echo "W: couldn't fetch RoMac's tested releases from $PINS_URL; using the last list fetched"
+	fi
+	date +%s > "$L/checked"
+	echo "Reading package lists... Done"
+}
+
+# a package's .deb, checked against the list; prints its path
+get_deb() {
+	p=$1 v=$2
+	line=$(avail | awk -v p="$p" -v v="$v" '$1 == p && $2 == v { print; exit }')
+	ps=$(pinned_sha "$p" "$v") pu=$(pinned_url "$p" "$v")
+	case "$pu" in *.deb | "") ;; *) line= ;; esac	# a part, not the .deb: always RoMac's copy
+	if [ -z "$line" ] && [ -n "$pu" ] && [ -n "$ps" ]; then
+		# gone from Andy's repository: RoMac's own copy of the tested build
+		line="$p $v - $pu $ps"
+	fi
+	[ -n "$line" ] || { echo "E: Version '$v' for '$p' was not found" >&2; return 1; }
+	f=$(echo "$line" | cut -d' ' -f4) s=$(echo "$line" | cut -d' ' -f5)
+	if [ -n "$ps" ] && [ "$ps" != "$s" ]; then
+		echo "E: $p $v isn't the build RoMac was tested with (its checksum has changed)" >&2
+		return 1
+	fi
+	mkdir -p "$U/cache"
+	deb=$U/cache/$(basename "$f")
+	if ! [ -f "$deb" ] || ! sha_ok "$deb" "$s"; then
+		echo "Get: $f" >&2
+		case "$f" in https://* | file://*) url=$f ;; *) url=$REPO/$f ;; esac
+		fetch "$deb" "$url" >&2 || return 1
+		sha_ok "$deb" "$s" || { echo "E: $f doesn't match its checksum" >&2; rm -f "$deb"; return 1; }
+	fi
+	echo "$deb"
+}
+
+# member NAME of the .deb's data, to stdout (only the names given are ever
+# unpacked)
+member() { tar -xOf "$1" 'data.tar.*' | tar -xOf - "$2"; }
+
+put_rom() {
+	deb=$1 v=$2
+	case "$deb" in
+	*.IMG) cp "$deb" "$D/RISCOS.IMG.new" ;;
+	*) member "$deb" ./opt/riscos/RISCOS.IMG > "$D/RISCOS.IMG.new" ;;
+	esac && [ -s "$D/RISCOS.IMG.new" ] || { rm -f "$D/RISCOS.IMG.new"; echo "E: no RISCOS.IMG in $deb"; return 1; }
+	if [ -f "$D/RISCOS.IMG" ]; then
+		cp "$D/RISCOS.IMG" "$U/rollback/RISCOS.IMG"
+		installed riscos-rom > "$U/rollback/version"
+	fi
+	mv "$D/RISCOS.IMG.new" "$D/RISCOS.IMG"
+}
+
+put_support() {
+	deb=$1
+	mkdir -p "$D/native"
+	for f in NativeSupport,ffa NativeBoot,feb; do
+		case "$deb" in
+		*.zip) unzip -p "$deb" "native/$f" ;;
+		*) member "$deb" "./opt/riscos/$f" ;;
+		esac > "$D/native/$f.new" 2>/dev/null && [ -s "$D/native/$f.new" ] &&
+			mv "$D/native/$f.new" "$D/native/$f" || rm -f "$D/native/$f.new"
+	done
+	[ -f "$D/native/NativeSupport,ffa" ]
+}
+
+put_harddisc() {
+	deb=$1 v=$2
+	st=$U/stage
+	rm -rf "$st"; mkdir -p "$st/data" "$st/control"
+	case "$deb" in
+	*.zip)	# RoMac's copy of a HardDisc4 (hd4/ in the zip): no postinst
+		ditto -x -k "$deb" "$st/data" || return 1
+		src=$st/data/hd4 ;;
+	*)	tar -xOf "$deb" 'data.tar.*' | tar -xf - -C "$st/data" || return 1
+		tar -xOf "$deb" 'control.tar.*' | tar -xf - -C "$st/control" || return 1
+		src=$st/data/riscos/HardDisc4 ;;
+	esac
+	hd=$D/hd4
+	[ -d "$src" ] || { echo "E: no HardDisc4 in $deb"; return 1; }
+	(cd "$src" && find . -type f | sed 's|^\./||' | sort) > "$st/files"
+	(cd "$src" && find . -type d | sed 's|^\./||') | while IFS= read -r d; do mkdir -p "$hd/$d"; done
+	while IFS= read -r f; do
+		# a file RISC OS has saved under its plain name (its type an
+		# extended attribute) gives way to the package's NAME,xxx
+		case "$f" in *,[0-9a-f][0-9a-f][0-9a-f]) plain=${f%,???}; [ -f "$hd/$plain" ] && rm -f "$hd/$plain" ;; esac
+		cp -p "$src/$f" "$hd/$f.dpkg-new" && mv -f "$hd/$f.dpkg-new" "$hd/$f"
+	done < "$st/files"
+	# files the version before had and this one hasn't
+	if [ -f "$U/files/riscos-harddisc" ]; then
+		sort "$U/files/riscos-harddisc" | comm -23 - "$st/files" | while IFS= read -r f; do rm -f "$hd/$f"; done
+	fi
+	cp "$st/files" "$U/files/riscos-harddisc"
+	# its postinst, on a stand-in root: Linux's /riscos/HardDisc4 is
+	# DATA/hd4, /usr/{lib,share}/riscos the package's, /var/lib/riscos ours
+	r=$U/root
+	rm -rf "$r/usr" "$r/riscos"; mkdir -p "$r/riscos" "$r/usr/lib" "$r/usr/share" "$r/var/lib/riscos" "$r/bin"
+	ln -s "$hd" "$r/riscos/HardDisc4"
+	[ -d "$st/data/usr/lib/riscos" ] && cp -R "$st/data/usr/lib/riscos" "$r/usr/lib/"
+	[ -d "$st/data/usr/share/riscos" ] && cp -R "$st/data/usr/share/riscos" "$r/usr/share/"
+	# no root here: the files are the Mac user's already
+	printf '#!/bin/sh\nexit 0\n' > "$r/bin/chown"
+	printf '#!/bin/sh\nexit 0\n' > "$r/bin/dpkg-query"
+	# GNU sed's -i (in place, no backup), which the postinst uses: macOS's
+	# sed takes the next argument as the backup's suffix
+	printf '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n' > "$r/bin/sed"
+	chmod +x "$r/bin/chown" "$r/bin/dpkg-query" "$r/bin/sed"
+	if [ -f "$st/control/postinst" ]; then
+		sed -e "s|/usr/lib/riscos/\([A-Za-z0-9_-]*\)|\"\$ROLROOT\"/usr/lib/riscos/\1 \"\$ROLROOT\"|g" \
+		    -e "s|\"/riscos/HardDisc4|\"\$ROLROOT/riscos/HardDisc4|g" \
+		    -e "s|'/riscos/HardDisc4|\"\$ROLROOT\"'/riscos/HardDisc4|g" \
+		    -e "s|=/var/lib/riscos|=\"\$ROLROOT\"/var/lib/riscos|g" \
+		    -e "s| /var/lib/riscos| \"\$ROLROOT\"/var/lib/riscos|g" \
+		    "$st/control/postinst" > "$r/postinst"
+		if ! ROLROOT=$r PATH="$r/bin:$PATH" sh "$r/postinst" configure; then
+			echo "W: riscos-harddisc's postinst didn't finish (its files are in place)"
+		fi
+	fi
+	rm -rf "$st"
+}
+
+install_one() {
+	p=$1 v=$2 n=$3 total=$4
+	echo "pmstatus:$p:$((n * 100 / total)):Downloading $p ($v)"
+	deb=$(get_deb "$p" "$v") || return 1
+	from=$(installed "$p")
+	echo "Unpacking $p ($v)${from:+ over ($from)} ..."
+	echo "pmstatus:$p:$(((n * 100 + 50) / total)):Installing $p ($v)"
+	case "$p" in
+	riscos-rom) put_rom "$deb" "$v" ;;
+	riscos-support) put_support "$deb" ;;
+	riscos-harddisc) put_harddisc "$deb" "$v" ;;
+	esac || { echo "E: $p ($v) couldn't be installed"; return 1; }
+	set_installed "$p" "$v"
+	echo "Setting up $p ($v) ..."
+	rm -f "$deb"
+}
+
+install() {
+	todo=""
+	for p in $PKGS; do n=$(upgrade_to "$p"); [ -n "$n" ] && todo="$todo $p=$n"; done
+	set -- $todo
+	total=$#
+	[ "$total" -gt 0 ] || { echo "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."; return 0; }
+	echo "The following packages will be upgraded:"
+	echo " $(echo $todo | sed 's/=[^ ]*//g')"
+	i=0
+	for pv in $todo; do
+		install_one "${pv%%=*}" "${pv#*=}" "$i" "$total" || return 100
+		i=$((i + 1))
+	done
+	echo "$total upgraded, 0 newly installed, 0 to remove and 0 not upgraded."
+}
+
+rollback() {
+	v=$1
+	if [ -f "$U/rollback/version" ] && [ "$(cat "$U/rollback/version")" = "$v" ] && [ -f "$U/rollback/RISCOS.IMG" ]; then
+		cur=$(installed riscos-rom)
+		cp "$D/RISCOS.IMG" "$U/rollback/RISCOS.IMG.cur"
+		cp "$U/rollback/RISCOS.IMG" "$D/RISCOS.IMG.new" && mv "$D/RISCOS.IMG.new" "$D/RISCOS.IMG"
+		mv "$U/rollback/RISCOS.IMG.cur" "$U/rollback/RISCOS.IMG"
+		echo "$cur" > "$U/rollback/version"
+		set_installed riscos-rom "$v"
+		echo "Setting up riscos-rom ($v) ..."
+		return 0
+	fi
+	install_one riscos-rom "$v" 0 1 || return 100
+}
+
+# the app's RISC OS and NativeSupport, where newer than what's installed
+adopt() {
+	res=$1
+	[ -f "$res/versions" ] || return 0
+	for p in riscos-rom riscos-support; do
+		a=$(awk -v p="$p" '$1 == p { print $2 }' "$res/versions")
+		i=$(installed "$p")
+		[ -n "$a" ] || continue
+		if [ -z "$i" ] || [ "$(vcmp "$a" "$i")" = 1 ]; then
+			case "$p" in
+			riscos-rom) cp "$res/RISCOS.IMG" "$D/RISCOS.IMG" ;;
+			riscos-support) mkdir -p "$D/native"; for f in NativeSupport,ffa NativeBoot,feb; do
+					[ -f "$res/native/$f" ] && cp "$res/native/$f" "$D/native/$f"; done ;;
+			esac
+			set_installed "$p" "$a"
+		fi
+	done
+	[ -n "$(installed riscos-harddisc)" ] || {
+		a=$(awk '$1 == "riscos-harddisc" { print $2 }' "$res/versions")
+		[ -n "$a" ] && set_installed riscos-harddisc "$a"
+	}
+}
+
+case "$cmd" in
+info) info ;;
+check) check || exit $?; info ;;
+install) install || exit $?; info ;;
+rollback) rollback "${3:?VERSION}" || exit $?; info ;;
+adopt) adopt "${3:?RES}" ;;
+vcmp) vcmp "$3" "$4" ;;
+pin) # print the installed versions as a tested-releases list (for the
+	# developer); with BASE, each line names BASE/FILE as RoMac's own copy
+	base=${3:-}
+	for p in $PKGS; do
+		v=$(installed "$p"); [ -n "$v" ] || continue
+		sh=$(avail | awk -v p="$p" -v v="$v" '$1 == p && $2 == v { print $5; exit }')
+		[ -n "$sh" ] || { echo "runway-update: $p $v isn't in the package lists (check first)" >&2; exit 1; }
+		fn=$(avail | awk -v p="$p" -v v="$v" '$1 == p && $2 == v { print $4; exit }')
+		echo "$p $v $sh${base:+ $base/$(basename "$fn")}"
+	done ;;
+*) echo "runway-update: unknown command $cmd" >&2; exit 2 ;;
+esac

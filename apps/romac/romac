@@ -1,0 +1,265 @@
+#!/bin/sh
+# romac
+# Part of RoMac and RoWin, RISC OS on macOS and Windows: https://davidsharp.com/romac-rowin
+# Copyright (c) 2026, David Sharp. BSD 2-Clause licence, see LICENSE.
+#
+# RoMac's launcher: run RISC OS on Linux's RISCOS.IMG in a macOS window, booted to the desktop
+# as the port's native init boots it: NativeBoot's settings, NativeSupport,
+# then HardDisc4's !Boot.
+#
+#   apps/romac/romac [Runway options...]
+#
+# Uses assets/ (RISCOS.IMG, hd4, native/NativeSupport,ffa, nv.bin). The
+# screen size is RISC_OS_ROL_ScreenWidth/Height (default 1024x768). CMOS
+# changes are kept in assets/nv-mac.bin.
+#
+# Packaged (tools/make-app.sh): ROMAC_RESOURCES is a read-only copy of those
+# files (the app's Resources) and ROMAC_DATA a writable folder. The first run
+# copies the disc there, as RISC OS can't use the app's path ('.' and
+# spaces) or write into it; the image and NativeSupport are copied when the
+# app's are newer than those installed (its "versions" file against
+# updates/installed), so Configure's Updates (tools/runway-update, which
+# Runway runs for it) keeps what it installs.
+set -e
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+res=${ROMAC_RESOURCES:-$repo/assets}
+a=${ROMAC_DATA:-$repo/assets}
+case "$a" in
+*.*|*' '*) echo "romac: RISC OS can't use a path with '.' or spaces: $a" >&2; exit 1 ;;
+esac
+bin=${ROMAC_BIN:-$repo/build-mac/runway}
+# what this launch was given (its environment and arguments), so Restart
+# RISC OS launches again just so: the app's files and RoMac's settings read
+# afresh, as at a quit and reopen (macwin.m, restart_now)
+mkdir -p "$a"
+env -0 > "$a/launch-env"
+if [ $# -gt 0 ]; then printf '%s\0' "$@"; fi > "$a/launch-args"
+export ROMAC_LAUNCHER="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" ROMAC_LAUNCH_SAVED="$a/launch"
+upd=$res/runway-update
+[ -x "$upd" ] || upd=$repo/tools/runway-update
+if [ "$a" != "$res" ]; then
+	mkdir -p "$a/native"
+	# ditto keeps the extended attributes IXFS holds file types in
+	[ -d "$a/hd4" ] || { echo "romac: first run, copying the hard disc to $a/hd4"; ditto "$res/hd4" "$a/hd4"; }
+	for f in RISCOS.IMG native/NativeSupport,ffa native/NativeBoot,feb; do
+		[ -f "$res/$f" ] || continue
+		if [ -f "$res/versions" ] && [ -x "$upd" ]; then
+			[ -f "$a/$f" ] || cp "$res/$f" "$a/$f"
+		else
+			cmp -s "$res/$f" "$a/$f" || cp "$res/$f" "$a/$f"
+		fi
+	done
+	[ -f "$a/nv.bin" ] || cp "$res/nv.bin" "$a/nv.bin"
+	[ -f "$res/versions" ] && [ -x "$upd" ] && "$upd" "$a" adopt "$res"
+fi
+ix() { printf 'IXFS:$%s' "$(printf %s "$1" | tr / .)"; }
+# Protected (the default, as RISC OS on Linux): RISC OS sees a tree of its
+# own (engine/mac/root.c): HardDisc4 as IXFS:$.riscos.HardDisc4, the home
+# folder as IXFS:$.riscos.Mac, the Mac's discs in IXFS:$.riscos.media,
+# native/ as IXFS:$.opt.riscos (read only), tmp/ as IXFS:$.tmp. Off
+# (RUNWAY_PROTECT=off, or the ProtectFiles setting NO): the Mac's whole /,
+# as before. Needs the Mac's discs (RUNWAY_NO_MEDIA turns it off).
+pr=${RUNWAY_PROTECT:-${ROMAC_PROTECT:-$(defaults read com.davidsharp.romac ProtectFiles 2>/dev/null || echo 1)}}
+case "$pr" in 0|off|NO|no|false) pr=off ;; *) pr=on ;; esac
+[ -n "${RUNWAY_NO_MEDIA+x}" ] && pr=off
+if [ "$pr" = on ]; then
+	export RUNWAY_PROTECT=on RUNWAY_ROOT_HD4="$a/hd4" RUNWAY_ROOT_OPT="$a/native" RUNWAY_ROOT_TMP="$a/tmp"
+	hd4_ix='IXFS:$.riscos.HardDisc4' native_ix='IXFS:$.opt.riscos'
+else
+	export RUNWAY_PROTECT=off
+	hd4_ix=$(ix "$a/hd4") native_ix=$(ix "$a/native")
+fi
+# RoMac's changes to RISC OS on Linux's HardDisc4 (hd4-overlay, in the app's
+# Resources; in the repo, apps/romac/hd4-overlay), laid over the disc at each
+# start, so a newer disc (Configure's Updates) keeps them:
+#   always/  RoMac's own (the !RoMac task and its boot task): replaced each
+#            time, an application ('!' folder) whole
+#   once/    defaults the user may change: each copied once (where the disc
+#            has nothing of that name), never again after, even if deleted
+# Each mirrors the disc (always/!Boot/Resources/!RoMac is
+# HardDisc4.!Boot.Resources.!RoMac); names starting with '.' are left out.
+# The task does nothing unless RoMac made IXFS:$.riscos.host, so the disc
+# still works under RISC OS on Linux.
+ov=$res/hd4-overlay
+if [ ! -d "$ov" ] || [ "$res" = "$repo/assets" ]; then ov=$repo/apps/romac/hd4-overlay; fi
+# overlay MODE FROM TO REL: FROM's contents onto TO (REL, its path in the
+# disc). Folders merge; an application ('!' folder, not !Boot) is one item.
+# once/'s items are noted in hd4-overlay-done when placed, so one the user
+# deletes stays deleted.
+done_list=$a/hd4-overlay-done
+overlay() {
+	for f in "$2"/* ; do
+		[ -e "$f" ] || continue
+		n=$(basename "$f") t=$3/$(basename "$f") rel=$4/$(basename "$f")
+		if [ -d "$f" ] && { [ "${n#!}" = "$n" ] || [ "$n" = "!Boot" ]; }; then
+			mkdir -p "$t" && overlay "$1" "$f" "$t" "$rel"
+		elif [ "$1" = always ]; then
+			[ "$f" -ef "$t" ] && continue
+			rm -rf "$t" && ditto "$f" "$t"
+		elif ! grep -qxF "$rel" "$done_list" 2>/dev/null; then
+			[ -e "$t" ] || ditto "$f" "$t"
+			echo "$rel" >> "$done_list"
+		fi
+	done
+}
+if [ -d "$a/hd4/!Boot" ] && [ -d "$ov" ]; then
+	[ -d "$ov/always" ] && overlay always "$ov/always" "$a/hd4" ""
+	[ -d "$ov/once" ] && overlay once "$ov/once" "$a/hd4" ""
+	# the task's old names: !macOS with the boot task macOS (to 0.1.223),
+	# and before that the boot task macOSInteg
+	rm -rf "$a/hd4/!Boot/Resources/!macOS"
+	rm -f "$a/hd4/!Boot/Choices/Boot/Tasks/macOS,feb" "$a/hd4/!Boot/Choices/Boot/Tasks/macOSInteg,feb"
+	# David's packages (davidsharp.com/riscos/pkg) among PackMan's sources:
+	# a line added to the user's own list (kept, not replaced), once, noted
+	# in hd4-overlay-done, so a source the user removes stays removed. With
+	# no list yet, the disc's own first (RoWin does the same, win/app.c)
+	pkg_src=https://davidsharp.com/riscos/pkg
+	pm="$a/hd4/!Boot/Choices/PackMan/Sources,fff"
+	[ ! -f "$pm" ] && [ -f "${pm%,fff}" ] && pm=${pm%,fff}
+	if ! grep -qxF "packman-source $pkg_src" "$done_list" 2>/dev/null; then
+		if [ ! -f "$pm" ] && [ -f "$res/hd4/!Boot/Choices/PackMan/Sources,fff" ]; then
+			mkdir -p "$a/hd4/!Boot/Choices/PackMan"
+			ditto "$res/hd4/!Boot/Choices/PackMan/Sources,fff" "$pm"
+		fi
+		if ! grep -qF "$pkg_src" "$pm" 2>/dev/null; then
+			[ -s "$pm" ] && [ -n "$(tail -c 1 "$pm")" ] && echo >> "$pm"
+			[ -f "$pm" ] || echo "# Sources written by PackMan" > "$pm"
+			echo "pkg $pkg_src" >> "$pm"
+			echo "romac: $pkg_src added to PackMan's sources"
+		fi
+		echo "packman-source $pkg_src" >> "$done_list"
+	fi
+	# PackMan, which the disc must have: put back in Apps.Admin from the
+	# app's disc, with PackMan's record of itself, when there is no !PackMan
+	# anywhere on the disc, as riscos-support (1.0.0079-1 on) does on Linux
+	# (RoMac's updates don't run riscos-support's scripts). One moved
+	# elsewhere, or a newer one, is left alone.
+	rpm="$res/hd4/Apps/Admin/!PackMan"
+	if [ -d "$rpm" ] && [ -z "$(find "$a/hd4" -maxdepth 4 -type d -name '!PackMan' -print 2>/dev/null | head -1)" ]; then
+		mkdir -p "$a/hd4/Apps/Admin" && ditto "$rpm" "$a/hd4/Apps/Admin/!PackMan"
+		pk="$a/hd4/!Boot/Resources/!Packages" rpk="$res/hd4/!Boot/Resources/!Packages"
+		if [ -d "$rpk/Info/PackMan" ]; then
+			rm -rf "$pk/Info/PackMan" && mkdir -p "$pk/Info" && ditto "$rpk/Info/PackMan" "$pk/Info/PackMan"
+		fi
+		# its line in PackMan's Status (tab-separated, the last line without
+		# a newline, as PackMan writes it): "Status" once PackMan has saved it
+		line=$(cat "$rpk/Status,fff" "$rpk/Status" 2>/dev/null | tr '\r' '\n' | grep "^PackMan	" | head -1)
+		st=$pk/Status
+		[ -f "$st" ] || st=$pk/Status,fff
+		if [ -n "$line" ] && [ -d "$pk" ]; then
+			if [ -f "$st" ]; then
+				awk -F'\t' -v l="$line" '$1 == "PackMan" { $0 = l; f = 1 } { printf "%s%s", (NR > 1 ? "\n" : ""), $0 }
+					END { if (!f) printf "%s%s", (NR ? "\n" : ""), l }' "$st" > "$st.new" && mv "$st.new" "$st"
+			else
+				printf '%s' "$line" > "$st"
+			fi
+		fi
+		echo "romac: PackMan was missing from the disc: put back in Apps.Admin"
+	fi
+	# PackMan's Selected (what the user chose to have: an upgrade makes the
+	# disc match it) is made by PackMan when it first installs something,
+	# and lists only what it installed. Packages the disc image or
+	# riscos-harddisc's installer put in, PackMan among them, are only in
+	# Status, so PackMan's Upgrade All removes them (RoMac Test, 27 Nov:
+	# PackMan, Folio, RDPServer and CaCertificates). Each package Status
+	# has installed that Selected doesn't name goes into Selected as it is
+	# in Status. One the user removed is in Selected already, and kept.
+	pk="$a/hd4/!Boot/Resources/!Packages"
+	for st in "$pk/Status" "$pk/Status,fff"; do [ -f "$st" ] && break; done
+	sel=$pk/Selected
+	[ -f "$sel" ] || sel=$pk/Selected,fff
+	if [ -f "$st" ] && [ -f "$sel" ]; then
+		add=$(awk -F'\t' 'NR == FNR { if ($1 != "") have[$1] = 1; next }
+			$3 == "installed" && !($1 in have)' "$sel" "$st")
+		if [ -n "$add" ]; then
+			{ [ -s "$sel" ] && [ -n "$(tail -c 1 "$sel")" ] && echo; printf '%s' "$add"; } >> "$sel"
+			echo "romac: PackMan's Selected given what Status has installed:" $(printf '%s\n' "$add" | cut -f1)
+		fi
+	fi
+fi
+rm -rf "$a/native/macOSIntegration"
+# RISC3D: Linux3D (in !RISC3D.GPU) starts only where /opt/riscos/rol-3d,
+# RISC OS on Linux's 3D helper, is there. Here the helper is the app's
+# romac-3d, which Runway starts itself: a stand-in of that name says so.
+if [ -x "$res/romac-3d" ] || [ -x "${RUNWAY_3D_PLAYER:-/nonexistent}" ]; then
+	printf '#!/bin/sh\n# RoMac: RISC3D draws with the Mac player (romac-3d), which RoMac starts\nexit 0\n' > "$a/native/rol-3d"
+	chmod 755 "$a/native/rol-3d"
+else
+	rm -f "$a/native/rol-3d"
+fi
+integ=""
+[ -f "$a/nv-mac.bin" ] || cp "$a/nv.bin" "$a/nv-mac.bin"
+# NativeBoot (riscos-support's), with this machine's paths
+if [ -f "$a/native/NativeBoot,feb" ]; then
+	{ echo "| RoMac: NativeBoot, with this machine's paths"
+	  [ -n "$integ" ] && echo "$integ"
+	  sed "s|IXFS:\\\$\.opt\.riscos\.|$native_ix.|g" "$a/native/NativeBoot,feb"; } > "$a/native/MacBoot,feb"
+else
+	cat > "$a/native/MacBoot,feb" <<OBEY
+| RoMac: as NativeBoot, with this machine's paths
+${integ}
+Set NativeSupport\$DAPlace 1
+Set NativeSupport\$High UnixLib,Shared,Cairo
+RMLoad $native_ix.NativeSupport
+/<IXFS\$HardDisc4>.!Boot
+OBEY
+fi
+# Tested releases: Updates offers only these (tools/runway-update); the
+# AllowUntestedUpdates setting or RUNWAY_ALLOW_UNTESTED=1 lifts that
+mkdir -p "$a/updates"
+tr=$res/tested-releases
+[ -f "$tr" ] || tr=$repo/apps/romac/tested-releases
+[ -f "$tr" ] && cp "$tr" "$a/updates/tested"
+au=${RUNWAY_ALLOW_UNTESTED:-${ROMAC_ALLOW_UNTESTED:-$(defaults read com.davidsharp.romac AllowUntestedUpdates 2>/dev/null || echo 0)}}
+case "$au" in 1|YES|yes|true) : > "$a/updates/allow-untested" ;; *) rm -f "$a/updates/allow-untested" ;; esac
+# the data folder (Configure's Updates; its files are never hidden in listings)
+export RUNWAY_DATA="$a"
+# Configure's Updates: Runway runs the updater for it
+[ -x "$upd" ] && export RUNWAY_UPDATER="$upd"
+# what's dropped on the window that isn't a file yet (promised files, text,
+# images, links) is made into files here; emptied at each start
+export RUNWAY_DROPDIR="$a/Dropped"
+rm -rf "$RUNWAY_DROPDIR"
+# FileCore disc images (*.hdf, or any with FileCore's boot block) put in
+# this folder are SCSIFS drives in RISC OS
+export RUNWAY_FILECORE_DIR="${RUNWAY_FILECORE_DIR:-${ROMAC_FILECORE_DIR:-$a/FileCore}}"
+export RISC_OS_IXFS_HardDisc4="$hd4_ix"
+export RISC_OS_Alias_IXFSBoot="Obey $native_ix.MacBoot"
+# Extended logging (Help menu, for one start; or RUNWAY_EXTENDED_LOG=1):
+# every Linux system call RISC OS makes, with times. The title bar says so.
+xl=$RUNWAY_EXTENDED_LOG
+if [ -z "$xl" ]; then
+	xl=$(defaults read com.davidsharp.romac ExtendedLoggingNextStart 2>/dev/null || echo 0)
+	# (for one start: used up now)
+	case "$xl" in 1|YES|yes|true) defaults delete com.davidsharp.romac ExtendedLoggingNextStart 2>/dev/null || true ;; esac
+fi
+case "$xl" in
+1|YES|yes|true)
+	export RUNWAY_EXTENDED_LOG=1 RUNWAY_LOG_TIME=1
+	set -- --strace "$@" ;;
+*) unset RUNWAY_EXTENDED_LOG ;;
+esac
+# Strict hardware mode (Settings menu, or RUNWAY_STRICT_HARDWARE=1): RISC OS
+# stops a program where a Pi or other ARM board would (engine/stricthw.c)
+sh=${RUNWAY_STRICT_HARDWARE:-$(defaults read com.davidsharp.romac StrictHardwareMode 2>/dev/null || echo 0)}
+case "$sh" in 1|YES|yes|true) export RUNWAY_STRICT_HARDWARE=1 ;; *) export RUNWAY_STRICT_HARDWARE=0 ;; esac
+# Exact Instruction Counting (Settings menu, or RUNWAY_EXACT_COUNT=1): Tarmac counts
+# every pass of a loop; off (the default), loops run faster (engine/thread.c)
+ec=${RUNWAY_EXACT_COUNT:-$(defaults read com.davidsharp.romac ExactInstructionCounting 2>/dev/null || echo 0)}
+case "$ec" in 1|YES|yes|true) export RUNWAY_EXACT_COUNT=1 ;; *) export RUNWAY_EXACT_COUNT=0 ;; esac
+# Game controllers: USB game pads and joysticks go to RISC OS's USB stack, as on
+# Linux (engine/mac/hid.c); always on, RUNWAY_HID=0 turns them off for one run
+case "${RUNWAY_HID:-1}" in 0|NO|no|false) export RUNWAY_HID=0 ;; *) export RUNWAY_HID=1 ;; esac
+# the log's header: what a problem report needs first
+# RISC OS's own output (the kernel's debug terminal) goes in the log as text lines only
+# (guest_stdout in engine/main.c); RUNWAY_GUEST_STDOUT=raw keeps all of it
+export RUNWAY_GUEST_STDOUT="${RUNWAY_GUEST_STDOUT:-text}"
+ver=$("$bin" --version 2>/dev/null | head -1)
+echo "RoMac log, started $(date '+%Y-%m-%d %H:%M:%S %z')${ROMAC_RESTART:+ (Restart RISC OS)}"
+echo "RoMac ${ver:-(version unknown)}; macOS $(sw_vers -productVersion 2>/dev/null) ($(sw_vers -buildVersion 2>/dev/null)); $(sysctl -n hw.model 2>/dev/null), $(sysctl -n machdep.cpu.brand_string 2>/dev/null), $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GB"
+echo "RISC OS on Linux: $(tr '\n' ' ' < "$a/updates/installed" 2>/dev/null)"
+[ -n "$RUNWAY_EXTENDED_LOG" ] && echo "Extended logging: on for this start (every system call, timed)"
+[ "$RUNWAY_STRICT_HARDWARE" = 1 ] && echo "Strict hardware mode: on"
+[ "$RUNWAY_EXACT_COUNT" = 1 ] && echo "Exact instruction counting: on"
+[ "$RUNWAY_HID" = 0 ] && echo "Game controllers: off"
+exec "$bin" "$@" "$a/RISCOS.IMG" --highmem --nvram "$a/nv-mac.bin"

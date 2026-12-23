@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html><head><title>JIT test: running</title>
+<style>html,body{margin:0;height:100%;background:#808080;font:48px sans-serif;color:#fff}</style>
+</head><body><div id="r">running</div>
+<script>
+// Hot loops and functions, so JavaScriptCore's JITs (baseline, then DFG)
+// compile them to native (Thumb-2) code. Pass: the whole page turns green
+// (#00c800) and the title says PASS; fail: red (#c80000).
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+function mix(a, b) { return ((a * 31) ^ (b >>> 3)) & 0xffff; }
+function sieve(n) {
+  var s = new Uint8Array(n + 1), c = 0;
+  for (var i = 2; i <= n; i++) if (!s[i]) { c++; for (var j = i * 2; j <= n; j += i) s[j] = 1; }
+  return c;
+}
+var ok = true, t0 = Date.now();
+try {
+  var h = 0;
+  for (var k = 0; k < 200000; k++) h = mix(h, k);
+  ok = ok && fib(24) === 46368 && sieve(100000) === 9592 && h === 9248;
+} catch (e) { ok = false; }
+var ms = Date.now() - t0;
+document.body.style.background = ok ? '#00c800' : '#c80000';
+document.getElementById('r').textContent = (ok ? 'PASS ' : 'FAIL ') + ms + ' ms';
+document.title = (ok ? 'PASS' : 'FAIL') + ' ' + ms + ' ms';
+</script></body></html>

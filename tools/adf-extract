@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+# adf-extract
+# Part of RoMac and RoWin, RISC OS on macOS and Windows: https://davidsharp.com/romac-rowin
+# Copyright (c) 2026, David Sharp. BSD 2-Clause licence, see LICENSE.
+"""Copy the files off a RISC OS floppy image (.adf: ADFS E format, new map,
+'Nick' directories) into a Mac folder that RoMac shows with their RISC
+OS file types:
+
+    tools/adf-extract DISC.adf [FOLDER]
+
+FOLDER defaults to the disc's name next to the image. Each file keeps its
+type as a ",xxx" suffix and its load and exec addresses (the type and date
+stamp, or an untyped file's addresses) in the user.RISC_OS.LoadExec extended
+attribute, as RoMac's own files do. RISC OS's "/" in a name becomes ".".
+
+Written from the published FileCore format (the new map: zones of
+allocation bits, fragments named by id; directories of 26-byte entries).
+D and L (old map), F (a map of several zones) and E+/F+ (big directories)
+aren't read yet."""
+import os, struct, sys
+
+
+def die(msg):
+    sys.exit("adf-extract: " + msg)
+
+
+class Disc:
+    def __init__(self, data):
+        self.d = data
+        r = data[4:4 + 60]  # the disc record, in zone 0 after its 4-byte header
+        (self.log2ss, self.spt, self.heads, self.density, self.idlen, self.log2bpmb,
+         _skew, _boot, _low, nz, self.zspare, self.root, self.size) = struct.unpack_from("<9BBHII", r)
+        self.nzones = nz + (r[0x2A] << 8 if len(r) > 0x2A else 0)
+        self.name = r[0x16:0x20].split(b"\0")[0].split(b"\r")[0].decode("latin-1").strip() or "Disc"
+        self.ss = 1 << self.log2ss
+        if not 8 <= self.log2ss <= 12 or not 8 <= self.idlen <= 21 or self.nzones < 1:
+            die("not a new-map FileCore disc (D or L format, or not RISC OS)")
+        self.bpmb = 1 << self.log2bpmb
+        self.frags = self._read_map()
+
+    def _read_map(self):
+        """id -> [(disc address, length)], in map order"""
+        frags = {}
+        bits_per_zone = self.ss * 8 - self.zspare
+        if self.nzones > 1:  # F format's map is mid-disc: not worked out yet
+            die("a disc with %d map zones (F format): only E format (one zone) is read so far" % self.nzones)
+        for z in range(self.nzones):
+            bits = int.from_bytes(self.d[: self.ss], "little")
+            first = 32 + 480  # after the header and zone 0's disc record
+            end = self.ss * 8
+            p = first
+            while p + self.idlen <= end:
+                fid = (bits >> p) & ((1 << self.idlen) - 1)
+                q = p + self.idlen
+                while q < end and not (bits >> q) & 1:
+                    q += 1
+                if q >= end:
+                    break
+                q += 1
+                # map bit -> disc address: zone z's bits follow zone z-1's, the
+                # first 480 (where zone 0's disc record is) before the disc's start
+                addr = (z * bits_per_zone + (p - 32) - 480) * self.bpmb
+                if fid > 1:  # 0 free, 1 bad blocks / the map's own spare
+                    frags.setdefault(fid, []).append((addr, (q - p) * self.bpmb))
+                p = q
+        return frags
+
+    def object(self, ind, length):
+        """an object's bytes from its indirect disc address"""
+        fid, off = ind >> 8, ind & 0xFF
+        parts = self.frags.get(fid)
+        if not parts:
+            raise ValueError("fragment %d not in the map" % fid)
+        data = b"".join(self.d[a:a + n] for a, n in parts)
+        if off:  # shares its fragment: the offset counts sharing units from 1
+            share = max(self.ss, self.bpmb)
+            data = data[(off - 1) * share:]
+        return data[:length]
+
+
+def dirname_of(raw):
+    out = []
+    for c in raw:
+        if c < 0x21:
+            break
+        out.append(c)
+    return bytes(out).decode("latin-1")
+
+
+def read_dir(disc, ind, size):
+    b = disc.object(ind, size)
+    if b[1:5] not in (b"Nick", b"Hugo"):
+        raise ValueError("not a directory (%r)" % b[1:5])
+    ents, p = [], 5
+    while p + 26 <= len(b) and b[p] != 0:
+        name = dirname_of(b[p:p + 10])
+        load, exe, ln = struct.unpack_from("<III", b, p + 10)
+        ia = b[p + 22] | b[p + 23] << 8 | b[p + 24] << 16
+        attr = b[p + 25]
+        ents.append((name, load, exe, ln, ia, attr))
+        p += 26
+    return ents
+
+
+def mac_name(n):
+    return n.replace("/", ".")
+
+
+def extract(disc, ind, size, to, depth=0):
+    os.makedirs(to, exist_ok=True)
+    for name, load, exe, ln, ia, attr in read_dir(disc, ind, size):
+        if attr & 8:  # a directory
+            extract(disc, ia, ln, os.path.join(to, mac_name(name)), depth + 1)
+            continue
+        typed = (load >> 20) == 0xFFF
+        fn = mac_name(name) + (",%03x" % ((load >> 8) & 0xFFF) if typed else "")
+        path = os.path.join(to, fn)
+        with open(path, "wb") as f:
+            f.write(disc.object(ia, ln))
+        os.setxattr(path, "user.RISC_OS.LoadExec", struct.pack("<II", load, exe)) if hasattr(os, "setxattr") else \
+            _setxattr(path, "user.RISC_OS.LoadExec", struct.pack("<II", load, exe))
+        print("  " * depth + fn, ln)
+
+
+def _setxattr(path, k, v):
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    if libc.setxattr(path.encode(), k.encode(), v, len(v), 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "setxattr " + path)
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        die("usage: adf-extract DISC.adf [FOLDER]")
+    data = open(sys.argv[1], "rb").read()
+    disc = Disc(data)
+    to = sys.argv[2] if len(sys.argv) == 3 else os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), disc.name)
+    print("%s: %d KB, %d-byte sectors, %d zone(s) -> %s" % (disc.name, len(data) // 1024, disc.ss, disc.nzones, to))
+    # the root directory: 2 KB in E and F format
+    extract(disc, disc.root, 2048, to)
+
+
+main()

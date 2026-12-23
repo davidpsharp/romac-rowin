@@ -1,0 +1,41 @@
+10 REM >hlalign: riscos-half-life's save-game case under strict hardware mode. CRestore::ReadField
+20 REM reads ints from packed save data with *(int *); a Pi 4 faults (SCTLR.A set). The read
+30 REM is made hot first (translated), then given an odd address, with A on and with A off.
+40 REM Also times the loop, for the speed of programs' code in the mode. BSD-2-Clause, David Sharp.
+45 ON ERROR PRINT "hlalign: error ";REPORT$;" at line ";ERL: END
+50 DIM code% 256, buf% 4096
+60 FOR pass%=0 TO 2 STEP 2
+70   P%=code%
+80   [OPT pass%
+90   .readf  LDR r0,[r0]           ; *(int *)p
+100          MOV pc,lr
+110   .sumlp  STMDB r13!,{r4,lr}    ; r0 buffer, r1 count; sums words and halfwords
+120          MOV r4,#0
+130   .l1     LDR r2,[r0,#4]
+140          LDRH r3,[r0,#10]
+150          ADD r4,r4,r2
+160          ADD r4,r4,r3
+170          STR r4,[r0,#8]
+180          SUBS r1,r1,#1
+190          BNE l1
+200          MOV r0,r4
+210          LDMIA r13!,{r4,pc}
+220   ]
+230 NEXT
+240 FOR i%=0 TO 63: buf%?i%=i%: NEXT
+250 A%=buf%: FOR i%=1 TO 5000: r%=USR(readf): NEXT: REM hot, aligned
+260 SYS "OS_MMUControl",0,0,-1 TO ,old%
+270 PRINT "hlalign: control &";~old%
+280 PRINT "hlalign: A on, unaligned read: ";FNtry(buf%+1)
+290 SYS "OS_MMUControl",0,0,NOT 2 TO ,o%
+300 PRINT "hlalign: A off, unaligned read: ";FNtry(buf%+1)
+310 SYS "OS_MMUControl",0,old% AND 2,NOT 2
+320 SYS "OS_MMUControl",0,0,-1 TO ,o%: PRINT "hlalign: control back &";~o%
+330 FOR k%=1 TO 3
+340   t%=TIME: A%=buf%: B%=20000000: r%=USR(sumlp): PRINT "hlalign: loop of 20M cs ";TIME-t%
+350 NEXT
+360 END
+370 DEF FNtry(a%)
+380 LOCAL ERROR
+390 ON ERROR LOCAL: ="fault: "+REPORT$
+400 A%=a%: ="read &"+STR$~USR(readf)

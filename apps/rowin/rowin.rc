@@ -1,0 +1,8 @@
+// rowin.rc
+// Part of RoMac and RoWin, RISC OS on macOS and Windows: https://davidsharp.com/romac-rowin
+// Copyright (c) 2026, David Sharp. BSD 2-Clause licence, see LICENSE.
+//
+// RoWin.exe's resources: its manifest and David's icon (apps/rowin/icons:
+// the icon suite's RoWin Style B, as RoMac's is Style B)
+1 24 "rowin.manifest"
+1 ICON "icons/RoWin.ico"

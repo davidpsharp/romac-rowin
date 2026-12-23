@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><title>JIT long: running</title>
+<style>html,body{margin:0;height:100%;background:#808080;font:32px sans-serif;color:#fff}</style>
+</head><body><div id="r">running</div>
+<script>
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+function mix(a, b) { return ((a * 31) ^ (b >>> 3)) & 0xffff; }
+function sieve(n) {
+  var s = new Uint8Array(n + 1), c = 0;
+  for (var i = 2; i <= n; i++) if (!s[i]) { c++; for (var j = i * 2; j <= n; j += i) s[j] = 1; }
+  return c;
+}
+function round() {
+  var h = 0;
+  for (var k = 0; k < 200000; k++) h = mix(h, k);
+  return fib(24) === 46368 && sieve(100000) === 9592 && h === 9248;
+}
+var ok = true, t0 = Date.now(), times = [], n = 0;
+while (Date.now() - t0 < 60000) { var a = Date.now(); ok = round() && ok; times.push(Date.now() - a); n++; }
+document.body.style.background = ok ? '#00c800' : '#c80000';
+document.getElementById('r').textContent = (ok ? 'PASS ' : 'FAIL ') + n + ' rounds in ' + (Date.now() - t0) +
+  ' ms; first ' + times[0] + ', second ' + times[1] + ', median ' + times.slice().sort(function(x,y){return x-y})[n>>1] + ', last ' + times[n-1] + ' ms';
+</script></body></html>
