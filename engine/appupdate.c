@@ -140,6 +140,12 @@ const char *appupdate_manifest_url(const char *app)
 	for (; app[i] && i < sizeof lower - 1; i++)
 		lower[i] = (char)tolower((unsigned char)app[i]);
 	lower[i] = 0;
+	/* RoWin for Windows on Arm has its own (rowin-arm64-manifest.txt), so
+	   it is never offered the x64 zip, and the two can be released apart */
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+	snprintf(url, sizeof url, "https://davidsharp.com/romac-rowin/%s-arm64-manifest.txt", lower);
+#else
 	snprintf(url, sizeof url, "https://davidsharp.com/romac-rowin/%s-manifest.txt", lower);
+#endif
 	return url;
 }

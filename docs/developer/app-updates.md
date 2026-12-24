@@ -8,6 +8,8 @@ RISC OS on Linux's own packages.
 - **At the start.** About four seconds after starting, the app reads its manifest:
   - RoMac: `https://davidsharp.com/romac-rowin/romac-manifest.txt`
   - RoWin: `https://davidsharp.com/romac-rowin/rowin-manifest.txt`
+  - RoWin for Windows on Arm: `https://davidsharp.com/romac-rowin/rowin-arm64-manifest.txt` (its
+    own, so it's never offered the x64 zip)
 
   It does this only while the setting is on, which it is unless the user turns it off.
 - **The setting.** It's called *Check for New Versions at Start* and can be changed in either of

@@ -1407,7 +1407,23 @@ static double cpu_share(void)
 	tsc_last = tsc, cyc_last = cyc;
 	return r;
 #else
-	return -1;
+	/* no time stamp counter to read (Arm64): the process's user and kernel
+	   time against the performance counter's, steadier over the half
+	   second than it sounds */
+	static ULONGLONG busy_last;
+	static LONGLONG qpc_last;
+	FILETIME c, x, k, u;
+	LARGE_INTEGER q, f;
+	if (!GetProcessTimes(GetCurrentProcess(), &c, &x, &k, &u))
+		return -1;
+	QueryPerformanceCounter(&q);
+	QueryPerformanceFrequency(&f);
+	ULONGLONG busy = ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) +
+			 ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);	/* 100 ns units */
+	double r = qpc_last && q.QuadPart > qpc_last ?
+		(double)(busy - busy_last) * 1e-7 / ((double)(q.QuadPart - qpc_last) / (double)f.QuadPart) : -1;
+	busy_last = busy, qpc_last = q.QuadPart;
+	return r;
 #endif
 }
 

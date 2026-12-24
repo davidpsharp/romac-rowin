@@ -95,6 +95,12 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>	/* the flat map: views, protections, the fault handler */
+/* the faulting instruction's address in a fault's CONTEXT */
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define WIN_CTX_PC(c) ((c)->Pc)
+#else
+#define WIN_CTX_PC(c) ((c)->Rip)
+#endif
 /* the protections this file keeps per host page, as numbers. The block's
    mappings never change on Windows (bmap clears; files stay indirect); its
    protections are kept only with the flat map (win_flat), on Tarmac's view */
@@ -1356,16 +1362,16 @@ static LONG CALLBACK win_block_fault(EXCEPTION_POINTERS *e)
 		}
 	}
 	if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !cur ||
-	    !tarmac_host_fault(cur->cpu, (uintptr_t)e->ContextRecord->Rip, &resume))
+	    !tarmac_host_fault(cur->cpu, (uintptr_t)WIN_CTX_PC(e->ContextRecord), &resume))
 		return EXCEPTION_CONTINUE_SEARCH;
 	win_block_faults++;
 	uintptr_t ga = (uintptr_t)e->ExceptionRecord->ExceptionInformation[1] - (uintptr_t)blk;
 	if (ga < (1ull << 32))
 		win_fault_hp[ga >> 16]++, win_fault_gp[ga >> 12]++;
-	win_fault_pc((uintptr_t)e->ContextRecord->Rip);
+	win_fault_pc((uintptr_t)WIN_CTX_PC(e->ContextRecord));
 	if ((win_block_faults & 4095) == 0)
 		win_flat_stats(0, 0);
-	e->ContextRecord->Rip = resume;
+	WIN_CTX_PC(e->ContextRecord) = resume;
 	return EXCEPTION_CONTINUE_EXECUTION;
 }
 

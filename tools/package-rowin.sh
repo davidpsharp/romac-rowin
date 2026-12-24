@@ -8,17 +8,26 @@
 # %LOCALAPPDATA%\RoWin). Run in MSYS2 MINGW64 from the repo root after
 # building build-win (ninja -C build-win). A = the RISC OS files (default
 # assets: RISCOS.IMG, nv.bin, hd4 with ,xxx file types, native).
+# For Windows on Arm, cross-built on a Mac (docs/developer/building.md):
+#   B=build-winarm64 ARCH=arm64 STRIP=$LLVM_MINGW/bin/llvm-strip tools/package-rowin.sh
+# B: the build folder; ARCH: x86_64 or arm64 (which Tarmac package's
+# licence); STRIP: the strip for the target. Without PowerShell (on a Mac),
+# zip makes dist/RoWin.zip.
 set -e
 repo=$(pwd)
 a=${A:-$repo/assets}
+b=${B:-build-win}
+arch=${ARCH:-x86_64}
+strip=${STRIP:-strip}
 d=$repo/dist/RoWin
-rm -rf "$repo/dist"; mkdir -p "$d/resources/native" "$d/Licences"
-cp build-win/RoWin.exe "$d/"
-strip "$d/RoWin.exe"
+if [ -d "$repo/dist" ]; then rm -r "$repo/dist"; fi
+mkdir -p "$d/resources/native" "$d/Licences"
+cp "$b/RoWin.exe" "$d/"
+"$strip" "$d/RoWin.exe"
 # RISC3D's player (Andy Youll's rol-3d for Windows, win/risc3d.c starts it),
 # in resources\ so RoWin.exe is the only program at the top
-cp build-win/rowin-3d.exe "$d/resources/"
-strip "$d/resources/rowin-3d.exe"
+cp "$b/rowin-3d.exe" "$d/resources/"
+"$strip" "$d/resources/rowin-3d.exe"
 cp "$a/RISCOS.IMG" "$a/nv.bin" "$d/resources/"
 # what they are (RoWin's Configure's Updates installs newer ones), and the
 # RISC OS on Linux releases Updates offers (shared with RoMac)
@@ -45,12 +54,12 @@ l=$d/Licences
 cp LICENSE "$l/rowin-license.txt"
 # (Tarmac's source, or the binary package built against without it)
 if [ -f third_party/tarmac/LICENSE ]; then cp third_party/tarmac/LICENSE "$l/Tarmac-LICENSE.txt"
-else cp prebuilt/tarmac-windows-x86_64/LICENSE "$l/Tarmac-LICENSE.txt"; fi
+else cp "prebuilt/tarmac-windows-$arch/LICENSE" "$l/Tarmac-LICENSE.txt"; fi
 cp third_party/riscos-risc3d/LICENSE "$l/RISC3D-LICENSE.txt"
 # RISC OS on Linux's licences go with RISC OS: no package without them
 cp third_party/riscos-linux/LICENSE "$l/RISC-OS-on-Linux-LICENSE.txt"
 cp third_party/riscos-linux/LICENCES.md "$l/RISC-OS-on-Linux-LICENCES.md"
-v=$(git describe --always --dirty 2>/dev/null || sed -n 's/.*RUNWAY_COMMIT "\(.*\)".*/\1/p' build-win/build_info.h)
+v=$(git describe --always --dirty 2>/dev/null || sed -n 's/.*RUNWAY_COMMIT "\(.*\)".*/\1/p' "$b/build_info.h")
 cat > "$l/README.txt" <<TXT
 RoWin ($v)
 RoWin (RISC OS on Windows) runs RISC OS on Linux's RISCOS.IMG on Windows,
@@ -116,6 +125,10 @@ it's on. Passing in it doesn't promise a program works on a Pi (timing,
 memory layout and graphics differ), so test there before a release too.
 TXT
 rm -f "$repo/dist/RoWin.zip"
-(cd "$repo/dist" && powershell -NoProfile -Command "Compress-Archive -Path RoWin -DestinationPath RoWin.zip" )
+if command -v powershell >/dev/null 2>&1; then
+	(cd "$repo/dist" && powershell -NoProfile -Command "Compress-Archive -Path RoWin -DestinationPath RoWin.zip" )
+else
+	(cd "$repo/dist" && zip -qr -X RoWin.zip RoWin)
+fi
 ls -la "$repo/dist"
 du -sh "$d"

@@ -22,8 +22,9 @@ This builds Tarmac in Release with no run-time type information, then makes
 The package is kept in git under `prebuilt/` (Tarmac's source isn't: `third_party/` is
 ignored). After packaging a new Tarmac, commit `prebuilt/` with the Tarmac commit in the
 message. A clone of Runway alone, with no `third_party/tarmac`, builds against the
-package for its host automatically. There are two: `darwin-arm64` (RoMac) and
-`windows-x86_64` (RoWin, made in MSYS2's MINGW64 shell). A Linux `linux-aarch64`
+package for its host automatically (cross-compiling, for the target). There are three:
+`darwin-arm64` (RoMac), `windows-x86_64` (RoWin, made in MSYS2's MINGW64 shell) and
+`windows-arm64` (RoWin for Windows on Arm, cross-built with llvm-mingw). A Linux `linux-aarch64`
 package would be made on the Pi the same way.
 
 Run the script once on each platform you ship for. On Windows the objects are PE, where

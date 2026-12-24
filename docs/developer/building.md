@@ -37,6 +37,22 @@ This makes `dist/RoWin` (`RoWin.exe`, `resources\` with `rowin-3d.exe` in it, an
 `dist/RoWin.zip`. A PC without Python can be given RISC3D's generated command tables, made
 elsewhere by `proto/gen.py`, with `-DROWIN_R3D_GEN=DIR`.
 
+## RoWin for Windows on Arm (cross-built on a Mac)
+
+Needs [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (RoWin 0.2.1 used release 20261202,
+the `ucrt-macos-universal` download), CMake, Ninja, Python 3 and `zip`. Set `LLVM_MINGW` to
+llvm-mingw's folder, then:
+
+```
+cmake -S . -B build-winarm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/windows-arm64.cmake -DLLVM_MINGW="$LLVM_MINGW"
+cmake --build build-winarm64
+B=build-winarm64 ARCH=arm64 STRIP="$LLVM_MINGW/bin/llvm-strip" tools/package-rowin.sh
+```
+
+This uses `prebuilt/tarmac-windows-arm64` and makes the same `dist/RoWin` and `dist/RoWin.zip`
+as above, for ARM64 Windows.
+
 ## What each package holds
 
 | | RoMac.app | RoWin folder |
