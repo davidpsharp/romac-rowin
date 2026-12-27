@@ -20,6 +20,8 @@ So RISC OS uses your computer's own storage, network, cloud drives and graphics 
 ## Deep integration
 
 - **Drag and drop, copy and paste**, both ways, with RISC OS file types kept.
+- **Retina resolution:** RISC OS uses every pixel of a high-DPI screen, for an incredibly sharp
+  desktop.
 - **Your files and drives:** home folder, iCloud, OneDrive, Google Drive and Dropbox in the
   Filer; USB sticks, SD cards and network shares on the icon bar.
 - **Networking that just works:** your Wi-Fi or Ethernet, exactly as it is.
