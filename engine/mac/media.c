@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include "runway.h"
+#include "discs.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <DiskArbitration/DiskArbitration.h>
@@ -55,14 +56,18 @@ extern char **environ;
 extern char **environ;
 
 #define MAXV 12			/* !DiscIcon has room for 12 */
+#define MAXALL 32		/* known: on the icon bar or hidden */
 
 struct vol {
 	char name[32];		/* RISC OS's name for it */
 	char mnt[MAXPATHLEN];	/* where macOS mounted it */
 	dev_t dev;		/* its files' st_dev */
 	bool present;
+	char key[200];		/* what it's remembered by (discs.h) */
+	char kind[12];		/* hard, removable, cd, image, network */
+	bool hidden;		/* hidden by the user: no icon */
 };
-static struct vol vols[MAXV];
+static struct vol vols[MAXALL];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char top_dir[MAXPATHLEN];	/* $TMPDIR/RoMac-PID: the guest's / when protected (mac/root.c) */
 static char base[MAXPATHLEN];	/* the guest's /riscos: top_dir/riscos */
@@ -81,7 +86,7 @@ void media_path(char *p, size_t n)
 		const char *nm = rest + 7;
 		size_t l = strcspn(nm, "/");
 		pthread_mutex_lock(&lock);
-		for (int i = 0; i < MAXV; i++)
+		for (int i = 0; i < MAXALL; i++)
 			if (vols[i].present && strlen(vols[i].name) == l && !strncasecmp(vols[i].name, nm, l)) {
 				snprintf(out, sizeof out, "%s%s", vols[i].mnt, nm + l);
 				break;
@@ -128,7 +133,7 @@ bool media_noexec(dev_t dev)
 {
 	if (!on)
 		return false;
-	for (int i = 0; i < MAXV; i++)
+	for (int i = 0; i < MAXALL; i++)
 		if (vols[i].present && vols[i].dev == dev)
 			return true;
 	return false;
@@ -163,12 +168,14 @@ static void riscos_name(const char *from, char *to, size_t n)
 
 static bool name_used(const char *nm)
 {
-	for (int i = 0; i < MAXV; i++)
+	for (int i = 0; i < MAXALL; i++)
 		if (vols[i].present && !strcasecmp(vols[i].name, nm))
 			return true;
 	return false;
 }
 
+/* the list !DiscIcon reads (those not hidden, up to 12), and all of them
+   with their state, for RISC OS's own use (discs.h) */
 static void write_list(void)
 {
 	char p[MAXPATHLEN], tmp[MAXPATHLEN];
@@ -177,11 +184,221 @@ static void write_list(void)
 	FILE *f = fopen(tmp, "w");
 	if (!f)
 		return;
-	for (int i = 0; i < MAXV; i++)
-		if (vols[i].present)
+	for (int i = 0, k = 0; i < MAXALL && k < MAXV; i++)
+		if (vols[i].present && !vols[i].hidden) {
 			fprintf(f, "%s\n", vols[i].name);
+			k++;
+		}
 	fclose(f);
 	rename(tmp, p);
+	snprintf(p, sizeof p, "%s/mediactl/all", base);
+	snprintf(tmp, sizeof tmp, "%s/mediactl/.all", base);
+	if (!(f = fopen(tmp, "w")))
+		return;
+	for (int i = 0; i < MAXALL; i++)
+		if (vols[i].present)
+			fprintf(f, "%s\t%s\t%s\t%s\n", vols[i].name, vols[i].hidden ? "hidden" : "shown", vols[i].kind,
+				strrchr(vols[i].mnt, '/') + 1);
+	fclose(f);
+	rename(tmp, p);
+}
+
+/* ---- discs the user has hidden (discs.h) ----
+
+   Kept in RoMac's settings (HiddenDrives: the keys of the discs hidden;
+   KnownDrives: those seen, for Hide New Drives; HideNewDrives), RoMac's own
+   (com.davidsharp.romac); RUNWAY_SETTINGS_DOMAIN names another, for tests */
+#define MAXHID 64
+static char hid[MAXHID][200];
+static int nhid;
+static char known[MAXHID][200];
+static int nknown;
+static bool hide_new;
+static DASessionRef da;
+static bool cf_bool(CFDictionaryRef d, CFStringRef k);
+
+static CFStringRef app_domain(void)
+{
+	static CFStringRef d;
+	if (!d) {
+		const char *e = rw_getenv("RUNWAY_SETTINGS_DOMAIN");
+		d = e && *e ? CFStringCreateWithCString(NULL, e, kCFStringEncodingUTF8) : kCFPreferencesCurrentApplication;
+	}
+	return d;
+}
+
+static void prefs_read(const char *key, char (*list)[200], int *n)
+{
+	*n = 0;
+	CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+	CFPropertyListRef v = CFPreferencesCopyAppValue(k, app_domain());
+	CFRelease(k);
+	if (!v)
+		return;
+	if (CFGetTypeID(v) == CFArrayGetTypeID())
+		for (CFIndex i = 0; i < CFArrayGetCount(v) && *n < MAXHID; i++) {
+			CFStringRef e = CFArrayGetValueAtIndex(v, i);
+			if (CFGetTypeID(e) == CFStringGetTypeID() &&
+			    CFStringGetCString(e, list[*n], sizeof list[*n], kCFStringEncodingUTF8))
+				(*n)++;
+		}
+	CFRelease(v);
+}
+
+static void prefs_write(const char *key, char (*list)[200], int n)
+{
+	CFMutableArrayRef a = CFArrayCreateMutable(NULL, n, &kCFTypeArrayCallBacks);
+	for (int i = 0; i < n; i++) {
+		CFStringRef e = CFStringCreateWithCString(NULL, list[i], kCFStringEncodingUTF8);
+		if (e) {
+			CFArrayAppendValue(a, e);
+			CFRelease(e);
+		}
+	}
+	CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+	CFPreferencesSetAppValue(k, a, app_domain());
+	CFPreferencesAppSynchronize(app_domain());
+	CFRelease(k);
+	CFRelease(a);
+}
+
+static int key_at(char (*list)[200], int n, const char *key)
+{
+	for (int i = 0; i < n; i++)
+		if (!strcmp(list[i], key))
+			return i;
+	return -1;
+}
+
+/* key added to (or taken from) a list kept in the settings; the oldest
+   goes when it's full */
+static void key_set(const char *pref, char (*list)[200], int *n, const char *key, bool in)
+{
+	int i = key_at(list, *n, key);
+	if (in == (i >= 0))
+		return;
+	if (in) {
+		if (*n == MAXHID) {
+			memmove(list[0], list[1], (MAXHID - 1) * sizeof list[0]);
+			(*n)--;
+		}
+		snprintf(list[(*n)++], sizeof list[0], "%s", key);
+	} else {
+		memmove(list[i], list[i + 1], (size_t)(*n - i - 1) * sizeof list[0]);
+		(*n)--;
+	}
+	prefs_write(pref, list, *n);
+}
+
+/* what volume mp (mounted from from, with statfs's flags) is remembered by,
+   and its kind: a network share by its address (without a user name), a
+   disc by its volume UUID, else by its name */
+static void vol_key(const char *mp, const char *from, uint32_t flags, char *key, size_t kn, char *kind, size_t kdn)
+{
+	snprintf(key, kn, "name:%s", mp + 9);
+	snprintf(kind, kdn, "removable");
+	if (!(flags & MNT_LOCAL)) {
+		snprintf(kind, kdn, "network");
+		const char *at = strchr(from, '@');
+		if (!strncmp(from, "//", 2) && at)
+			snprintf(key, kn, "net://%s", at + 1);
+		else
+			snprintf(key, kn, "net:%s", from);
+		return;
+	}
+	if (!da || strncmp(from, "/dev/", 5))
+		return;
+	DADiskRef dk = DADiskCreateFromBSDName(NULL, da, from + 5);
+	CFDictionaryRef d = dk ? DADiskCopyDescription(dk) : NULL;
+	if (d) {
+		CFUUIDRef u = CFDictionaryGetValue(d, kDADiskDescriptionVolumeUUIDKey);
+		if (u && CFGetTypeID(u) == CFUUIDGetTypeID()) {
+			CFStringRef us = CFUUIDCreateString(NULL, u);
+			char b[64];
+			if (us && CFStringGetCString(us, b, sizeof b, kCFStringEncodingUTF8))
+				snprintf(key, kn, "uuid:%s", b);
+			if (us)
+				CFRelease(us);
+		}
+		char mk[64] = "", model[64] = "";
+		CFStringRef k = CFDictionaryGetValue(d, kDADiskDescriptionMediaKindKey);
+		if (k)
+			CFStringGetCString(k, mk, sizeof mk, kCFStringEncodingUTF8);
+		CFStringRef m = CFDictionaryGetValue(d, kDADiskDescriptionDeviceModelKey);
+		if (m)
+			CFStringGetCString(m, model, sizeof model, kCFStringEncodingUTF8);
+		if (strstr(mk, "CD") || strstr(mk, "DVD") || strstr(mk, "BD"))
+			snprintf(kind, kdn, "cd");
+		else if (strstr(model, "Disk Image"))
+			snprintf(kind, kdn, "image");
+		else if (cf_bool(d, kDADiskDescriptionDeviceInternalKey) && !cf_bool(d, kDADiskDescriptionMediaRemovableKey))
+			snprintf(kind, kdn, "hard");
+		CFRelease(d);
+	}
+	if (dk)
+		CFRelease(dk);
+}
+
+/* a volume new to this run: hidden if the user hid it before, or if Hide
+   New Drives is on and it has never been seen */
+static bool vol_hidden(const char *key)
+{
+	if (key_at(hid, nhid, key) >= 0)
+		return true;
+	if (key_at(known, nknown, key) < 0) {
+		key_set("KnownDrives", known, &nknown, key, true);
+		if (hide_new) {
+			key_set("HiddenDrives", hid, &nhid, key, true);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* hide disc name, or show it again (lock not held) */
+void media_hide(const char *name, bool hide)
+{
+	if (!on)
+		return;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < MAXALL; i++)
+		if (vols[i].present && !strcasecmp(vols[i].name, name) && vols[i].hidden != hide) {
+			vols[i].hidden = hide;
+			key_set("HiddenDrives", hid, &nhid, vols[i].key, hide);
+			rw_log("media: %s (%s) %s", vols[i].name, vols[i].key, hide ? "hidden" : "shown");
+			write_list();
+		}
+	pthread_mutex_unlock(&lock);
+}
+
+bool media_hide_new(int set)
+{
+	if (set >= 0 && (set != 0) != hide_new) {
+		hide_new = set != 0;
+		CFPreferencesSetAppValue(CFSTR("HideNewDrives"), hide_new ? kCFBooleanTrue : kCFBooleanFalse,
+					 app_domain());
+		CFPreferencesAppSynchronize(app_domain());
+	}
+	return hide_new;
+}
+
+int media_discs(struct media_disc *d, int max)
+{
+	int n = 0;
+	if (!on)
+		return 0;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < MAXALL && n < max; i++)
+		if (vols[i].present) {
+			memset(&d[n], 0, sizeof d[n]);
+			snprintf(d[n].name, sizeof d[n].name, "%s", vols[i].name);
+			snprintf(d[n].label, sizeof d[n].label, "%s", strrchr(vols[i].mnt, '/') + 1);
+			snprintf(d[n].kind, sizeof d[n].kind, "%s", vols[i].kind);
+			d[n].hidden = vols[i].hidden;
+			n++;
+		}
+	pthread_mutex_unlock(&lock);
+	return n;
 }
 
 /* RoMac's Show Network Shares setting: shares (SMB, AFP, NFS, WebDAV: no
@@ -193,7 +410,7 @@ static bool look(void)
 {
 	struct statfs *m;
 	int n = getmntinfo(&m, MNT_NOWAIT);
-	bool seen[MAXV] = { false }, changed = false;
+	bool seen[MAXALL] = { false }, changed = false;
 	pthread_mutex_lock(&lock);
 	for (int j = 0; j < n; j++) {
 		const char *mp = m[j].f_mntonname;
@@ -202,14 +419,14 @@ static bool look(void)
 		if (!show_net && !(m[j].f_flags & MNT_LOCAL))
 			continue;
 		int i;
-		for (i = 0; i < MAXV; i++)
+		for (i = 0; i < MAXALL; i++)
 			if (vols[i].present && !strcmp(vols[i].mnt, mp))
 				break;
-		if (i == MAXV) {
+		if (i == MAXALL) {
 			/* new: a free slot and a name */
-			for (i = 0; i < MAXV && vols[i].present; i++)
+			for (i = 0; i < MAXALL && vols[i].present; i++)
 				;
-			if (i == MAXV)
+			if (i == MAXALL)
 				continue;
 			char nm[32], try[32];
 			riscos_name(mp + 9, nm, sizeof nm);
@@ -221,15 +438,19 @@ static bool look(void)
 			vols[i].present = true;
 			struct stat vs;
 			vols[i].dev = stat(mp, &vs) == 0 ? vs.st_dev : (dev_t)-1;
+			vol_key(mp, m[j].f_mntfromname, m[j].f_flags, vols[i].key, sizeof vols[i].key, vols[i].kind,
+				sizeof vols[i].kind);
+			vols[i].hidden = vol_hidden(vols[i].key);
 			char d[MAXPATHLEN];
 			snprintf(d, sizeof d, "%s/media/%s", base, vols[i].name);
 			mkdir(d, 0755);
 			changed = true;
-			rw_log("media: %s is %s", mp, vols[i].name);
+			rw_log("media: %s is %s (%s, %s)%s", mp, vols[i].name, vols[i].kind, vols[i].key,
+			       vols[i].hidden ? ": hidden" : "");
 		}
 		seen[i] = true;
 	}
-	for (int i = 0; i < MAXV; i++)
+	for (int i = 0; i < MAXALL; i++)
 		if (vols[i].present && !seen[i]) {
 			char d[MAXPATHLEN];
 			snprintf(d, sizeof d, "%s/media/%s", base, vols[i].name);
@@ -270,6 +491,17 @@ static void ejects(void)
 	DIR *c = opendir(d);
 	struct dirent *e;
 	while (c && (e = readdir(c))) {
+		bool hide = !strncmp(e->d_name, "hide-", 5), show = !strncmp(e->d_name, "show-", 5);
+		if (hide || show) {
+			/* RISC OS hiding a disc or showing it again (discs.h) */
+			char req[MAXPATHLEN], nm[64];
+			snprintf(req, sizeof req, "%s/%s", d, e->d_name);
+			unlink(req);
+			snprintf(nm, sizeof nm, "%s", e->d_name + 5);
+			nm[strcspn(nm, ",")] = 0;	/* (a RISC OS file type) */
+			media_hide(nm, hide);
+			continue;
+		}
 		if (strncmp(e->d_name, "eject-", 6))
 			continue;
 		char req[MAXPATHLEN], mnt[MAXPATHLEN] = "", nm[32] = "";
@@ -279,7 +511,7 @@ static void ejects(void)
 		if (disc_eject(e->d_name + 6))
 			continue;
 		pthread_mutex_lock(&lock);
-		for (int i = 0; i < MAXV; i++)
+		for (int i = 0; i < MAXALL; i++)
 			if (vols[i].present && !strcasecmp(vols[i].name, e->d_name + 6)) {
 				snprintf(mnt, sizeof mnt, "%s", vols[i].mnt);
 				snprintf(nm, sizeof nm, "%s", vols[i].name);
@@ -1158,7 +1390,7 @@ size_t media_guest(const char *m, char *out, size_t n)
 		return 0;
 	size_t best = 0;
 	pthread_mutex_lock(&lock);
-	for (int i = 0; i < MAXV; i++) {
+	for (int i = 0; i < MAXALL; i++) {
 		size_t l = strlen(vols[i].mnt);
 		if (vols[i].present && l > best && !strncmp(m, vols[i].mnt, l) && (!m[l] || m[l] == '/')) {
 			best = l;
@@ -1224,6 +1456,12 @@ void media_init(void)
 	Boolean have = false;
 	Boolean pref = CFPreferencesGetAppBooleanValue(CFSTR("ShowNetworkShares"), CFSTR("com.davidsharp.romac"), &have);
 	show_net = nsh ? atoi(nsh) != 0 : have ? pref : true;
+	/* the discs hidden (discs.h) */
+	prefs_read("HiddenDrives", hid, &nhid);
+	prefs_read("KnownDrives", known, &nknown);
+	hide_new = CFPreferencesGetAppBooleanValue(CFSTR("HideNewDrives"), app_domain(), &have) && have;
+	if (nhid)
+		rw_log("media: %d disc%s hidden", nhid, nhid == 1 ? "" : "s");
 	const char *fd = rw_getenv("RUNWAY_FILECORE_DIR");
 	if (fd && *fd) {
 		snprintf(img_dir, sizeof img_dir, "%s", fd);

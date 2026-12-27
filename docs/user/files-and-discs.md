@@ -29,16 +29,43 @@ Open the **IXFS** drive and you see your computer's useful places, not its whole
   files). This is a view, not a security sandbox: `*macOS` and `*Windows` commands still run as
   you.
 
-## Discs on the icon bar
+## Drives on the icon bar
 
 | | RoMac | RoWin |
 |---|---|---|
 | USB sticks and SD cards | Yes, as the Finder mounts them | Yes |
 | Disc images | Images the Finder opens | |
-| Network shares | Shares the Mac is connected to (**Settings → Show Network Shares on the Icon Bar**) | Shares Windows is connected to, lettered or not, with a folder for each share (**Settings → Show Network Shares on the Icon Bar**) |
-| Your computer's own drives | | C: and the PC's other fixed drives (**Settings → Show Local Drives on the Icon Bar**) |
+| Network shares | Shares the Mac is connected to (**Settings → Drives on the Icon Bar → Show Network Shares**) | Shares Windows is connected to, lettered or not, with a folder for each share (**Settings → Drives on the Icon Bar → Show Network Shares**) |
+| Your computer's own drives | | C: and the PC's other fixed drives (**Settings → Drives on the Icon Bar → Show Local Drives**), except any that Windows's Explorer is set to hide |
 
 Each icon's menu has **Open**, **Free** and **Eject**.
+
+### Choosing which drives appear
+
+**Settings → Drives on the Icon Bar** lists every drive the app can see (discs, cards, disc images and network shares), with a tick by each one
+on the icon bar. Untick a drive to take its icon away; tick it to bring the icon back. The app
+remembers your choice, so a drive you've hidden stays hidden when you start again or plug it
+back in. A hidden drive keeps working in Filer windows that are already open on it.
+
+**Hide New Drives** in the same menu starts every drive the app hasn't seen before as hidden.
+
+Eject is different. On RoMac it ejects the drive from the Mac, and on RoWin it takes the icon
+away only until RoWin starts again (a USB stick or card is ejected from Windows).
+
+RISC OS programs and Obey files can do the same through files in `IXFS:$.riscos.mediactl`:
+
+| | |
+|---|---|
+| `*Create IXFS:$.riscos.mediactl.hide-NAME` | Hides the drive whose icon is called NAME |
+| `*Create IXFS:$.riscos.mediactl.show-NAME` | Shows it again |
+| `IXFS:$.riscos.mediactl.all` | Lists every drive, a line each: its RISC OS name, `shown` or `hidden`, its kind (`hard`, `removable`, `cd`, `image` or `network`) and its name on the computer, separated by tabs |
+
+## Shared discs (ShareFS)
+
+The **Discs** icon shows discs shared by other RISC OS computers on your network. If you run
+two copies of RoMac or RoWin on one computer, only the first can use ShareFS. In the second,
+clicking **Discs** or sharing a folder tells you so. To use shared discs there, quit the first
+copy, then choose **Restart RISC OS** in the second.
 
 ## RISC OS-format discs (FileCore)
 
@@ -67,5 +94,8 @@ Names such as `Price£List` or `Café` work on both sides: RISC OS's characters 
 Unicode equivalents, so the Finder and Explorer show them properly, and RISC OS gets exactly its
 own back.
 
+- RISC OS allows `?`, `<`, `>` and `"` in names, and Windows doesn't. RoWin saves such a file
+  with another character in their place, which Explorer may show as a box or a dot. RISC OS
+  still shows the name you gave.
 - Names with characters RISC OS has no font for (emoji, Chinese, Greek) look garbled in RISC
   OS, but the files still open, copy and save.

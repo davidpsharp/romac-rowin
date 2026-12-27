@@ -16,7 +16,8 @@
   Show Status Bar** (RoMac).
 - **RoWin's screen scale.** On a PC whose display setting scales apps (125%, 150%), **View →
   Screen Scale** chooses between following Windows's scale and sharp whole pixels (1× or 2×).
-  RoMac is always sharp on Retina displays.
+  RoMac needs no such setting.
+- **High Resolution** makes RISC OS itself sharper on a Retina or 4K-class screen: see below.
 - **RoWin's menu bar** can hide itself (**Settings → Auto-Hide the Menu Bar**) and drop down
   when the pointer reaches the top of the window.
 - **Restart RISC OS** starts RISC OS again from the beginning without quitting the app: RoMac
@@ -24,6 +25,22 @@
   saved in RISC OS is lost, so the app asks first.
 - **Quitting** stops RISC OS at once, so the app asks first. To close RISC OS's applications
   properly first, choose **Shutdown** from the Task Manager's menu on the icon bar.
+
+## High Resolution
+
+**Settings → High Resolution (Retina)** in RoMac, or **High Resolution** in RoWin, lets
+RISC OS draw with every pixel of a Retina Mac's screen, or of a PC's 4K-class one. The desktop
+stays the same size, and text and lines are much sharper.
+It's on to start with; turning it off or on takes effect at once.
+
+- **RoMac** uses it on a Retina display. On an ordinary display the window goes back to ordinary
+  resolution by itself, and changes again when you drag it back.
+- **RoWin** needs Windows's display scale to be 175% or more, or **View → Screen Scale → 2×**.
+  Otherwise the menu says that it needs 2×.
+- There are four times as many pixels to draw, so some programs will be slower. Turn it off if one
+  is too slow.
+- A program that was open when you switched may show text at the wrong size. Close it and open
+  it again.
 
 ## The mouse
 

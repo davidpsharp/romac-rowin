@@ -226,6 +226,40 @@ void threads_chunk_stats(tarmac_chunk_stats *sum)
 	pthread_mutex_unlock(&threads_lock);
 }
 
+/* RUNWAY_CODE_STATS: each thread's own Tarmac counts, by the thread itself
+   (they aren't atomic), the first time it runs after each 10 minutes (or
+   SECONDS, its value from 2 up), and for the one that ends RISC OS */
+static int code_stats = -1;
+static void code_stats_log(struct gthread *t, bool last)
+{
+	if (code_stats < 0) {
+		const char *v = getenv("RUNWAY_CODE_STATS");
+		int n = v ? atoi(v) : 0;
+		code_stats = !v ? 0 : n > 1 ? n : 600;
+	}
+	if (!code_stats)
+		return;
+	static _Thread_local uint64_t next;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	if (!last && (uint64_t)ts.tv_sec < next)
+		return;
+	next = (uint64_t)ts.tv_sec + (uint64_t)code_stats;
+	tarmac_chunk_stats c;
+	tarmac_get_chunk_stats(t->cpu, &c);
+	rw_log("code stats: epoch %lld thread %d%s: translated %llu, chunks held %llu, armlets held %llu, native bytes %llu, "
+	       "evictions %llu, native reclaims %llu, flushes %llu; ranges waiting %zu", (long long)time(NULL), (int)t->tid, last ? " (end)" : "",
+	       (unsigned long long)c.translated, (unsigned long long)c.chunks_held, (unsigned long long)c.armlets_held,
+	       (unsigned long long)c.native_code_bytes, (unsigned long long)c.evictions, (unsigned long long)c.native_reclaims,
+	       (unsigned long long)c.flushes, t->inval_count);
+}
+
+void code_stats_end(void)	/* on the thread that ends RISC OS */
+{
+	if (cur)
+		code_stats_log(cur, true);
+}
+
 /* Code may have been translated from either of the guest's views (macOS:
    Tarmac's block, or Runway's own for pages the block refuses). */
 /* code invalidations, for the window's slow-path log: calls, bytes, and
@@ -269,12 +303,21 @@ static void invalidate_host(void *host, uint32_t len)
 			tarmac_invalidate_code(t->cpu, host, len);
 			continue;
 		}
+		/* A thread waiting in a system call takes none until it runs
+		   again (RISC OS's waits for ever on its own): a range already
+		   there isn't put in twice, and past INVAL_MAX of them all its
+		   translated code goes instead */
 		pthread_mutex_lock(&t->inval_lock);
-		if (t->inval_count == t->inval_cap) {
-			t->inval_cap = t->inval_cap ? t->inval_cap * 2 : 8;
-			t->inval = realloc(t->inval, t->inval_cap * sizeof *t->inval);
+		if (t->inval_count < INVAL_MAX) {
+			size_t k = t->inval_count;
+			while (k > 0 && !((uint8_t *)t->inval[k - 1].host <= (uint8_t *)host &&
+					  (uint8_t *)t->inval[k - 1].host + t->inval[k - 1].len >= (uint8_t *)host + len))
+				k--;
+			if (!k) {
+				t->inval[t->inval_count] = (struct inval){ host, len };
+				__atomic_store_n(&t->inval_count, t->inval_count + 1, __ATOMIC_SEQ_CST);
+			}
 		}
-		t->inval[t->inval_count++] = (struct inval){ host, len };
 		pthread_mutex_unlock(&t->inval_lock);
 		tarmac_stop(t->cpu);
 	}
@@ -294,8 +337,11 @@ static void apply_invalidations(struct gthread *t)
 	if (!__atomic_load_n(&t->inval_count, __ATOMIC_RELAXED))
 		return;
 	pthread_mutex_lock(&t->inval_lock);
-	for (size_t i = 0; i < t->inval_count; i++)
-		tarmac_invalidate_code(t->cpu, t->inval[i].host, t->inval[i].len);
+	if (t->inval_count == INVAL_MAX)
+		tarmac_invalidate_all_code(t->cpu);
+	else
+		for (size_t i = 0; i < t->inval_count; i++)
+			tarmac_invalidate_code(t->cpu, t->inval[i].host, t->inval[i].len);
 	t->inval_count = 0;
 	pthread_mutex_unlock(&t->inval_lock);
 }
@@ -392,6 +438,24 @@ static void undef_log(void)
 	memset(undc, 0, sizeof undc);
 	pthread_mutex_unlock(&undc_lock);
 }
+/* MRC p15, 0, Rt, c9, c14, 0: PMUSERENR, which user mode may always read, and
+   which reads as 0 on Linux: the performance counters aren't for programs.
+   Tarmac has none, so it is undefined there. x264 looks at it as it starts
+   (FFmpeg's H.264 encoder, which got SIGILL). */
+static bool pmu_read(tarmac *cpu, const tarmac_exit *x)
+{
+	unsigned rt = x->instruction >> 12 & 15;
+	if ((x->instruction & 0x0FFF0FFFu) != 0x0E190F1Eu || x->instruction >> 28 == 15 || rt == 15 ||
+	    (x->flags & TARMAC_EXIT_FLAG_THUMB))
+		return false;
+	tarmac_user_state s;
+	tarmac_get_user_state(cpu, &s);
+	s.r[rt] = 0;
+	s.r[15] = x->pc + 4;
+	tarmac_set_user_state(cpu, &s);
+	return true;
+}
+
 uint64_t guest_aborts, guest_undefs;	/* for the window's slow-path log */
 uint32_t guest_undef_last[2];		/* the last undefined instruction and its pc */
 static void fault_signal(struct gthread *t, const tarmac_exit *x)
@@ -790,7 +854,8 @@ void threads_destroy_for_profile(double secs)
 void thread_run(struct gthread *t)
 {
 	cur = t;
-	t->tid = host_gettid();
+	if (!t->tid)		/* (thread_start gave the others theirs: once only) */
+		t->tid = host_gettid();
 	t->pthread = pthread_self();
 	host_thread_start(t);
 	run_lock(t);
@@ -799,6 +864,8 @@ void thread_run(struct gthread *t)
 			run_unlock();
 			run_lock(t);
 		}
+		if (code_stats)	/* (before the ranges are taken, to count them) */
+			code_stats_log(t, false);
 		apply_invalidations(t);
 		stricthw_apply(t->cpu);
 		sig_deliver_pending(t);
@@ -861,6 +928,8 @@ void thread_run(struct gthread *t)
 		case TARMAC_EXIT_PREFETCH_ABORT:
 		case TARMAC_EXIT_DATA_ABORT:
 		case TARMAC_EXIT_BKPT:
+			if (x.reason == TARMAC_EXIT_UNDEFINED && pmu_read(t->cpu, &x))
+				break;
 			/* a file mapped shared grew some way not seen: go again */
 			if (x.reason != TARMAC_EXIT_UNDEFINED && x.reason != TARMAC_EXIT_BKPT &&
 			    !(x.flags & TARMAC_EXIT_FLAG_NOT_EXEC)) {	/* (Strict hardware: no remap fixes it) */
@@ -910,6 +979,7 @@ void thread_exit(struct gthread *t, int status)
 		host_futex_wake(t->clear_child_tid, 1);
 	}
 	thread_forget(t);
+	host_thread_end(t);
 	tarmac_destroy(t->cpu);
 	pthread_exit(NULL);
 }
@@ -937,6 +1007,8 @@ struct start {
 	pthread_mutex_t m;
 	pthread_cond_t c;
 	bool started;
+	gaddr ptid;
+	pid_t tid;
 };
 
 static void *thread_start(void *arg)
@@ -951,6 +1023,12 @@ static void *thread_start(void *arg)
 	tarmac_set_vfp_state(t->cpu, &st->v);
 	if ((st->flags & A_CLONE_CHILD_SETTID) && mem_ok(st->ctid, 4, true))
 		memcpy(G(st->ctid), &t->tid, 4);
+	/* the parent's copy too, before the thread can run: glibc has both at
+	   one address, and a thread that ended first had its ID put back after
+	   it was cleared, so that joining it never returned */
+	if ((st->flags & A_CLONE_PARENT_SETTID) && mem_ok(st->ptid, 4, true))
+		memcpy(G(st->ptid), &t->tid, 4);
+	st->tid = t->tid;
 	pthread_mutex_lock(&st->m);
 	st->started = true;
 	pthread_cond_signal(&st->c);
@@ -974,7 +1052,7 @@ int64_t thread_clone(struct gthread *p, tarmac_user_state *s, uint32_t flags, ga
 	if (flags & A_CLONE_CHILD_CLEARTID)
 		t->clear_child_tid = ctid;
 
-	struct start st = { .t = t, .s = *s, .flags = flags, .ctid = ctid };
+	struct start st = { .t = t, .s = *s, .flags = flags, .ctid = ctid, .ptid = ptid };
 	tarmac_get_vfp_state(p->cpu, &st.v);
 	st.s.r[0] = 0;
 	if (newsp)
@@ -1001,7 +1079,5 @@ int64_t thread_clone(struct gthread *p, tarmac_user_state *s, uint32_t flags, ga
 	pthread_mutex_unlock(&st.m);
 	pthread_mutex_destroy(&st.m);
 	pthread_cond_destroy(&st.c);
-	if ((flags & A_CLONE_PARENT_SETTID) && mem_ok(ptid, 4, true))
-		memcpy(G(ptid), &t->tid, 4);
-	return t->tid;
+	return st.tid;		/* (t may have ended, and gone) */
 }

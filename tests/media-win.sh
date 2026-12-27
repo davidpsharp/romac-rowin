@@ -17,7 +17,7 @@ Echo EX start
 Ex IXFS:$.riscos.media.<Media$First>
 Echo EX end
 OBEY
-name=$(cmd //c vol C: 2>/dev/null | tr -d '\r' | sed -n 's/.*drive C is \(.*\)/\1/p' | tr -c 'A-Za-z0-9_\n-' '_' | sed 's/__*/_/g; s/_$//')
+name=$(cmd /c vol C: </dev/null 2>/dev/null | tr -d '\r' | sed -n 's/.*drive C is \(.*\)/\1/p' | tr -c 'A-Za-z0-9_\n-' '_' | sed 's/__*/_/g; s/_$//')
 [ -n "$name" ] || name=Drive_C
 export RISC_OS_Media_First="$name" RISC_OS_Alias_IXFSBoot='Obey IXFS:$.tmp.runway-media.boot'
 timeout 25 build-win/runway.exe assets/RISCOS.IMG --nvram /tmp/runway-media/nv.bin </dev/null >$d/out 2>$d/err

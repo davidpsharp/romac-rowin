@@ -8,7 +8,10 @@
 | System | macOS 13 or later | Windows 10 (version 1803 or later) or Windows 11 |
 | Download | `RoMac-<version>-mac-arm64.zip` | `RoWin-<version>-windows-x86_64.zip` |
 
-Intel Macs and Windows on Arm aren't supported yet.
+Intel Macs aren't supported.
+
+There's an experimental RoWin for Windows 11 on Arm PCs, `RoWin-<version>-windows-arm64.zip`. It has been
+tested only in a virtual machine so far, not on a real Arm PC. It installs the same way as RoWin.
 
 ## Installing
 

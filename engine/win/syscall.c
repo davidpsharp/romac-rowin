@@ -32,6 +32,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <sddl.h>
+#include "sharefs.h"
 #include "host.h"
 #include "win.h"
 #include "usbfs.h"
@@ -488,7 +489,10 @@ static bool gjoin(const char *base, const char *rel, char *out, size_t n)
    its top-bit bytes made Unicode by RISC OS's table (Price£List, Café,
    [arrows]); coming back, a name whose characters all have RISC OS bytes gets
    them, so RISC OS finds it by the name it used. Others (emoji, Chinese)
-   pass as their UTF-8 bytes. */
+   pass as their UTF-8 bytes. The five characters RISC OS allows in a name
+   and Windows doesn't (" < > ? |, as in Reporter's logs) are Windows's
+   private-use U+F000 + the character, as other systems' file sharing gives
+   them: RISC OS sees its own name, the Explorer a box or a dot. */
 static const uint16_t ro_hi[32] = {
 	0x20AC, 0x0174, 0x0175, 0xF083, 0xF084, 0x0176, 0x0177, 0xF087,	/* &80-&87 */
 	0x21E6, 0x21E8, 0x21E9, 0x21E7, 0x2026, 0x2122, 0x2030, 0x2022,	/* &88-&8F */
@@ -531,9 +535,16 @@ static long utf8_next(const unsigned char **s)
 	return (long)u;
 }
 
+static bool not_windows(uint32_t u)	/* a character Windows has no file names with */
+{
+	return u == '"' || u == '<' || u == '>' || u == '?' || u == '|';
+}
+
 /* a code point as UTF-16 at o; how many units */
 static int u16_put(wchar_t *o, uint32_t u)
 {
+	if (not_windows(u))
+		u += 0xF000;
 	if (u < 0x10000) {
 		o[0] = (wchar_t)u;
 		return 1;
@@ -568,7 +579,7 @@ bool win_name_in(const char *g, wchar_t *out, size_t n)
 		for (const unsigned char *s = (const unsigned char *)g; *s; s++) {
 			if (o + 2 > n)
 				return false;
-			out[o++] = *s < 0x80 ? *s : *s < 0xA0 ? ro_hi[*s - 0x80] : *s;
+			out[o++] = not_windows(*s) ? 0xF000 + *s : *s < 0x80 ? *s : *s < 0xA0 ? ro_hi[*s - 0x80] : *s;
 		}
 	out[o] = 0;
 	return true;
@@ -582,7 +593,7 @@ size_t win_name_out(const wchar_t *w, char *out, size_t n)
 		uint32_t u = *p;
 		if (u >= 0xD800 && u < 0xDC00 && p[1] >= 0xDC00 && p[1] < 0xE000)
 			u = 0x10000 + ((u - 0xD800) << 10) + (uint32_t)(*++p - 0xDC00);
-		int b = ro_byte(u);
+		int b = u >= 0xF000 && not_windows(u - 0xF000) ? (int)(u - 0xF000) : ro_byte(u);
 		if (b < 0 || o + 1 >= n)
 			ok = false;
 		else
@@ -1192,7 +1203,13 @@ int win_fd_keep(int fd)
 		return 0;
 	}
 	AcquireSRWLockExclusive(&fd_lock);
-	int k = nkept < NKEEP ? ++nkept : 0;
+	int k = 1;
+	while (k <= nkept && kept[k - 1])
+		k++;		/* (win_fd_unkeep's, used again) */
+	if (k > NKEEP)
+		k = 0;
+	else if (k > nkept)
+		nkept = k;
 	if (k)
 		kept[k - 1] = o;	/* the reference stays */
 	ReleaseSRWLockExclusive(&fd_lock);
@@ -1201,9 +1218,27 @@ int win_fd_keep(int fd)
 	return k;
 }
 
+/* nothing else has file `keep`: no descriptor of the guest's, no message on
+   its way with it, nor the window's screen */
+bool win_fd_keep_only(int keep)
+{
+	return keep > 0 && keep <= nkept && kept[keep - 1] && __atomic_load_n(&kept[keep - 1]->refs, __ATOMIC_ACQUIRE) == 1;
+}
+
+/* file `keep` let go, with its memory; nothing of it is mapped now */
+void win_fd_unkeep(int keep)
+{
+	AcquireSRWLockExclusive(&fd_lock);
+	struct wobj *o = keep > 0 && keep <= nkept ? kept[keep - 1] : NULL;
+	if (o)
+		kept[keep - 1] = NULL;
+	ReleaseSRWLockExclusive(&fd_lock);
+	obj_put(o);
+}
+
 void *win_fd_window(int keep, uint64_t size)
 {
-	if (keep <= 0 || keep > nkept)
+	if (keep <= 0 || keep > nkept || !kept[keep - 1])
 		return NULL;
 	struct wobj *o = kept[keep - 1];
 	o->pad_fixed = true;
@@ -1217,7 +1252,7 @@ void *win_fd_window(int keep, uint64_t size)
    &8000 from 0, and the shared libraries' at a 64 KB boundary from 0. */
 void win_fd_align(int keep, uint32_t d)
 {
-	if (keep <= 0 || keep > nkept)
+	if (keep <= 0 || keep > nkept || !kept[keep - 1])
 		return;
 	struct wobj *o = kept[keep - 1];
 	uint32_t pad = d & 0xF000;
@@ -1243,7 +1278,7 @@ void win_fd_align(int keep, uint32_t d)
    and the section is secsize bytes */
 bool win_fd_section(int keep, void **sec, uint32_t *pad, uint64_t *secsize)
 {
-	if (keep <= 0 || keep > nkept)
+	if (keep <= 0 || keep > nkept || !kept[keep - 1])
 		return false;
 	struct wobj *o = kept[keep - 1];
 	*sec = o->sec;
@@ -2691,6 +2726,7 @@ void do_syscall(struct gthread *t, tarmac_user_state *s)
 	case ARM_NR_set_tls: s->tpidruro = a[0]; r = 0; break;
 	case ARM_NR_get_tls: r = s->tpidruro; break;
 	case ARM_NR_runway_stricthw: r = stricthw_call(a[0], a[1], a[2]); break;
+	case ARM_NR_runway_sharefs: r = sharefs_call(a[0], a[1], a[2]); break;
 	case ARM_NR_cacheflush:
 		if (a[1] > a[0])
 			threads_invalidate_code(a[0], a[1] - a[0]);

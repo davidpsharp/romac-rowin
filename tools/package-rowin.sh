@@ -42,9 +42,11 @@ rm -f "$d/resources/hd4-overlay/README.md" "$d/resources/hd4-overlay/once/.gitke
 cp "apps/romac/hd4-overlay/always/!Boot/Resources/!RoMac/!Run,feb" \
    "apps/romac/hd4-overlay/always/!Boot/Resources/!RoMac/!RunImage,ffb" \
    "$d/resources/hd4-overlay/always/!Boot/Resources/!RoWin/"
-# RoMac's StrictHW (strict hardware mode's RISC OS side), shared the same way
+# RoMac's StrictHW (strict hardware mode's RISC OS side) and ShareNote (why a second
+# RoWin has no shared discs), shared the same way
 mkdir -p "$d/resources/hd4-overlay/always/!Boot/Choices/Boot/PreDesk"
 cp -r "apps/romac/hd4-overlay/always/!Boot/Choices/Boot/PreDesk/StrictHW" \
+   "apps/romac/hd4-overlay/always/!Boot/Choices/Boot/PreDesk/ShareNote" \
    "$d/resources/hd4-overlay/always/!Boot/Choices/Boot/PreDesk/"
 # and RoMac's NoBanner (no start-up banner), shared the same way
 mkdir -p "$d/resources/hd4-overlay/once/!Boot/Choices/Boot/PreDesk"

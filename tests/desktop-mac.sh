@@ -26,7 +26,7 @@ rm -rf "$d/data/hd4/Apps/!RiSH"
 cp assets/RISCOS.IMG assets/nv.bin "$d/data/"
 cp assets/native/NativeSupport,ffa "$d/data/native/"
 ROMAC_RESOURCES="$d/data" ROMAC_DATA="$d/data" \
-RUNWAY_NO_MEDIA=1 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d" \
+RUNWAY_NO_MEDIA=1 RUNWAY_HIRES=0 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d" \
 	timeout 120 apps/romac/romac --stats >"$d/out" 2>"$d/err" || true
 if python3 tools/ppmdiff.py "$d" assets/ref-desktop-mac; then
 	echo "PASS desktop on macOS: the 8 screenshots match ($d)"

@@ -49,7 +49,7 @@ if [ -n "$EVENTS" ]; then	# merged in time order: the runner takes them in file 
 fi
 echo "$((secs + 2)) quit" >>"$d/events"
 ROMAC_RESOURCES="$d/data" ROMAC_DATA="$d/data" ROMAC_BIN="$bin" RUNWAY_DISPLAY=builtin \
-RUNWAY_NO_MEDIA=1 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" \
+RUNWAY_NO_MEDIA=1 RUNWAY_HIRES=0 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" \
 	timeout $((secs + 30)) apps/romac/romac >"$d/out" 2>"$d/err" </dev/null || true
 grep -a -A5 'UNSUPPORTED' "$d/err" | head -12 || true
 last=$(ls "$d/shots"/*.ppm 2>/dev/null | tail -1)

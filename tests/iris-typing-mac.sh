@@ -33,7 +33,8 @@ hd="IXFS:\$$(printf %s "$d/data/hd4" | tr / .)"
 printf 'Run %s.IrisApril2026.!Iris.!Run --html %s.IrisTest.g\n' "$hd" "$hd" \
 	>"$d/data/hd4/!Boot/Choices/Boot/Tasks/ZZIris,feb"
 # Iris's window at 820 x 690 on a 1024 x 768 desktop: the search box at 400,312
-# (its text at y 320-346 since Google's layout of 7 December 2026; 302-324 before)
+# (its text at y 300-326, from x 214, in Google's layout of 25 December 2026; it
+# moves now and then: look at the last shot if the text "never showed in full")
 python3 - >"$d/events" <<'PY'
 ev = ["100 click 400 312 0x70"]
 keys = [0x2A, 0x2E, 0x3D, 0x50, 0x5F, 0x2F, 0x3D, 0x5F, 0x2F, 0x30, 0x29, 0x53]	# risc os open
@@ -48,7 +49,7 @@ ev.sort(key=lambda l: float(l.split()[0]))
 print("\n".join(ev))
 PY
 ROMAC_RESOURCES="$res" ROMAC_DATA="$d/data" ROMAC_BIN="$bin" RUNWAY_DISPLAY=builtin ROMAC_DISPLAY=builtin \
-RUNWAY_NO_MEDIA=1 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" \
+RUNWAY_NO_MEDIA=1 RUNWAY_HIRES=0 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" \
 	timeout 200 "$res/romac" >"$d/out" 2>&1 </dev/null || true
 # the search box's dark pixels over time: the last change of more than a
 # caret's worth is the last letter
@@ -59,7 +60,7 @@ fs = sorted(f for f in os.listdir(d) if f.endswith('.ppm'))
 last = None; changes = []
 for f in fs:
     b = open(os.path.join(d, f), 'rb').read(); p = b.split(None, 4); w = int(p[1]); rgb = p[4]
-    n = sum(1 for y in range(320, 346) for x in range(244, 780) if sum(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3]) < 300)
+    n = sum(1 for y in range(300, 326) for x in range(214, 740) if sum(rgb[(y * w + x) * 3:(y * w + x) * 3 + 3]) < 300)
     t = float(f[1:-4])
     if last is None or abs(n - last) > 8:
         changes.append((t, n)); last = n

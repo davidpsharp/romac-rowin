@@ -35,12 +35,20 @@ REM   ready         made after each of drop, clip-mac-new, dragstart, dragout
 REM                 and refresh: the one file this task looks for at each poll
 REM                 (a look-up through IXFS costs much more on Windows); it
 REM                 deletes it, then looks for the others
+REM   mode          High Resolution (or not): a desktop of W by H pixels with
+REM                 eigen factors X and Y ("W H X Y"), in the colours there
+REM                 are now. (A plain change of size doesn't come this way:
+REM                 RISC OS on Linux's own task makes it, and keeps the
+REM                 eigen factors in force)
 REM   flag-at       (made at start) the address, in hex, of a word in the
 REM                 RMA that RoMac sets to 1 after making "ready" (if the
 REM                 next word is &52574C46, "FLWR"): the task looks for
 REM                 "ready" only then, or every 5 s (a look through IXFS is
 REM                 some 20 system calls; ten a second were most of an idle
-REM                 RISC OS's file work on Windows)
+REM                 RISC OS's file work on Windows). The two words after
+REM                 tell RoMac the desktop's eigen factors, which the mode
+REM                 change it sees doesn't: &45490000 + X + Y << 8, then the
+REM                 mode's width + height << 16
 REM   here          Alt+Menu on a Filer window opens this task's menu
 REM                 (a filter on the Filer's mouse clicks, in the RMA, takes
 REM                 the click from the Filer); its choice: the action (show,
@@ -80,7 +88,8 @@ DEF PROCinit
   msgs%!12 = 4 : REM Message_DataLoadAck
   msgs%!16 = 15 : REM Message_ClaimEntity
   msgs%!20 = 16 : REM Message_DataRequest
-  msgs%!24 = 0
+  msgs%!24 = &400C1 : REM Message_ModeChange
+  msgs%!28 = 0
   name$ = FNvar("HostIntegration$Name") : IF name$ = "" THEN name$ = "RoMac"
   SYS "Wimp_Initialise", 380, &4B534154, name$, msgs% TO , task%
   REM a window that is never opened: clipboard transfers name one
@@ -102,9 +111,9 @@ DEF PROCinit
   dragging% = FALSE : drag_ok% = TRUE
   check_all% = TRUE : REM (at the start: anything already waiting)
   looks% = 0
-  SYS "XOS_Module", 6, , , 16 TO , , flag% ;k%
+  SYS "XOS_Module", 6, , , 32 TO , , flag% ;k%
   IF k% AND 1 THEN flag% = 0
-  IF flag% THEN !flag% = 0 : flag%!4 = &52574C46 : PROCput("flag-at", STR$~flag%)
+  IF flag% THEN !flag% = 0 : flag%!4 = &52574C46 : PROCeigen : PROCput("flag-at", STR$~flag%)
   here_path$ = "" : rish_wait% = 0 : menu_open% = FALSE
   DIM hmenu% 28 + 24 * 5, htext% 160
   PROCfilter_on
@@ -181,10 +190,54 @@ DEF PROCidle
     PROCclaim
   ENDIF
   IF FNexists(dir$ + "drop") THEN PROCdrop
+  IF FNexists(dir$ + "mode") THEN PROCmode
   IF FNexists(dir$ + "refresh") THEN
     SYS "XOS_File", 6, dir$ + "refresh"
     PROCrefresh
   ENDIF
+ENDPROC
+
+REM the desktop's eigen factors and size, for RoMac
+DEF PROCeigen
+  LOCAL x%, y%, xw%, yw%
+  IF flag% = 0 THEN ENDPROC
+  SYS "OS_ReadModeVariable", -1, 4 TO , , x%
+  SYS "OS_ReadModeVariable", -1, 5 TO , , y%
+  SYS "OS_ReadModeVariable", -1, 11 TO , , xw%
+  SYS "OS_ReadModeVariable", -1, 12 TO , , yw%
+  flag%!8 = &45490000 + x% + (y% << 8)
+  flag%!12 = xw% + 1 + (yw% + 1 << 16)
+ENDPROC
+
+REM a mode RoMac asks for, with its eigen factors (High Resolution)
+DEF PROCmode
+  LOCAL f%, l$, w%, h%, x%, y%, m%, i%, o%, l2%, flags%, e%
+  f% = OPENIN(dir$ + "mode")
+  IF f% = 0 THEN ENDPROC
+  IF NOT EOF#f% THEN l$ = GET$#f%
+  CLOSE#f%
+  SYS "XOS_File", 6, dir$ + "mode"
+  w% = VAL l$ : l$ = MID$(l$, INSTR(l$, " ") + 1)
+  h% = VAL l$ : l$ = MID$(l$, INSTR(l$, " ") + 1)
+  x% = VAL l$ : y% = VAL MID$(l$, INSTR(l$, " ") + 1)
+  IF w% < 320 OR h% < 200 THEN ENDPROC
+  SYS "OS_ReadModeVariable", -1, 9 TO , , l2%
+  c%!0 = 1 : c%!4 = w% : c%!8 = h% : c%!12 = l2% : c%!16 = -1
+  c%!20 = 4 : c%!24 = x% : c%!28 = 5 : c%!32 = y%
+  o% = 36
+  REM the rest of the mode there is now (its colours: ModeFlags, NColour)
+  SYS "OS_ScreenMode", 1 TO , m%
+  IF m% < 0 OR m% > 255 THEN
+    i% = m% + 20
+    WHILE !i% <> -1 AND o% < 200
+      IF !i% = 0 OR !i% = 3 THEN c%!o% = !i% : c%!(o% + 4) = i%!4 : o% += 8
+      i% += 8
+    ENDWHILE
+  ENDIF
+  c%!o% = -1
+  SYS "XWimp_SetMode", c% TO e% ;flags%
+  IF flags% AND 1 THEN PROClog("mode " + STR$w% + "x" + STR$h% + ": " + FNerr(e%)) ELSE PROClog("mode " + STR$w% + "x" + STR$h% + ", eigen factors " + STR$x% + "," + STR$y%)
+  PROCeigen
 ENDPROC
 
 REM every Filer window on IXFS read again: a file changed (UpCall 3) whose
@@ -415,6 +468,7 @@ ENDPROC
 DEF PROCmessage
   CASE b%!16 OF
     WHEN 0 : quit% = TRUE
+    WHEN &400C1 : PROCeigen
     WHEN 15 : REM another program claimed the clipboard: fetch it for the Mac
       IF b%!4 <> task% AND (b%!20 AND 4) <> 0 THEN own% = FALSE : PROCfetch
     WHEN 16 : REM a paste, while the clipboard is the Mac's

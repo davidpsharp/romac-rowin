@@ -548,6 +548,7 @@ void do_syscall(struct gthread *t, tarmac_user_state *s)
 			rw_log("SWIs: %llu in the run, %llu through an exit", (unsigned long long)fast,
 			       (unsigned long long)slow);
 		}
+		code_stats_end();
 		fflush(NULL);
 		syscall(SYS_exit_group, I(0));
 		__builtin_unreachable();

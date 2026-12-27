@@ -17,6 +17,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <GL/gl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,7 +174,22 @@ static void *CreateContext(void *d, void *cfg, void *share, const EGLint *attrs)
 static EGLBoolean MakeCurrent(void *d, void *draw, void *read, void *ctx)
 {
 	(void)d; (void)draw; (void)read;
-	return wglMakeCurrent(ctx ? dc : NULL, (HGLRC)ctx) ? 1 : 0;
+	if (!wglMakeCurrent(ctx ? dc : NULL, (HGLRC)ctx))
+		return 0;
+	/* once per player: what draws, in RoWin's log (its standard error), so a
+	   slow game can be told from Windows's software OpenGL (a VM's, or no
+	   GPU driver) */
+	static int said;
+	if (ctx && !said) {
+		said = 1;
+		const char *r = (const char *)glGetString(GL_RENDERER), *v = (const char *)glGetString(GL_VENDOR);
+		const char *ver = (const char *)glGetString(GL_VERSION);
+		int soft = !r || strstr(r, "GDI Generic") || strstr(r, "llvmpipe") || strstr(r, "Basic Render");
+		fprintf(stderr, "rol-3d: OpenGL from %s: %s, %s%s\n", v ? v : "?", r ? r : "?", ver ? ver : "?",
+			soft ? " (software: no GPU)" : "");
+		fflush(stderr);
+	}
+	return 1;
 }
 
 static EGLBoolean DestroyContext(void *d, void *ctx)

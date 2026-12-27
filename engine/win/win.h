@@ -22,6 +22,8 @@ int win_fd_keep(int fd);
 /* the whole file `keep` mapped readable and writable, at least size bytes,
    or NULL (only memfds, for now) */
 void *win_fd_window(int keep, uint64_t size);
+bool win_fd_keep_only(int keep);
+void win_fd_unkeep(int keep);
 /* file `keep`'s section (a memfd's), its byte o at the section's o + pad */
 bool win_fd_section(int keep, void **sec, uint32_t *pad, uint64_t *secsize);
 /* at file `keep`'s first shared mapping, at guest address offset + d: its
@@ -112,6 +114,8 @@ void integ_init(HWND h);
 bool integ_timer(UINT_PTR id);
 #endif
 void integ_tick(void);
+int integ_eigen(int *w, int *h);	/* the desktop's eigen factor and its mode's size; -1: not started */
+void integ_write_mode(const char *m, size_t n);	/* "W H X Y": a mode with eigen factors */
 void integ_write_flag(const char *name);	/* an empty file for the task: "refresh" */
 void integ_pressed(void);
 /* a move with a RISC OS button (key) held, outside the window or not: true

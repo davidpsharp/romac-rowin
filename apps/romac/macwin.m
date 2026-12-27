@@ -85,14 +85,12 @@ static int width = 0, height = 0, log2bpp = -1, row_bytes;
    the pixel rate) fill a 4:3 screen with pixels twice as wide as tall;
    640 x 256 or 640 x 200 (TV-timed) with pixels twice as tall as wide.
    Every other mode, the desktop's included, has square pixels. */
-static int pix_w = 1, pix_h = 1;
+static double pix_w = 1, pix_h = 1;	/* points; half a one in High Resolution (pix_update) */
 static int asked_w, asked_h;	/* the last mode request_mode sent: a desktop the window's size */
+static double asked_at;	/* when it asked for a mode that hasn't come yet; else 0 */
 static double asked_win_w, asked_win_h;	/* the window's screen area (points) when it asked */
 
-static void pixel_shape(int w, int h)
-{
-	display_pixel_shape(w, h, asked_w, asked_h, &pix_w, &pix_h);
-}
+static int asked_e = 1;		/* and its eigen factors: 0 in High Resolution */
 static uint32_t modeflags, palette[256], start_addr, active_addr;
 static bool have_start, have_active;
 static int req_w = 1024, req_h = 768;
@@ -114,9 +112,13 @@ static double ptr_on_since;
 static double hold_frame_until;	/* after a restart: modes on the way to the old one keep the window */
 static bool script_zoom;	/* the test script's "zoom" */
 
+static double last_input;	/* when RISC OS was last sent a key or a move */
+
 static void send_report(int reason, uint32_t a, uint32_t b, uint32_t c)
 {
 	struct report r = { reason, a, b, c };
+	if (reason != R_MODE_SYNC && reason != R_VERSION)
+		last_input = now_s_();
 	if (send(sock, &r, sizeof r, 0) < 0 && errno != EAGAIN)
 		perror("runway: window: send");
 }
@@ -158,6 +160,7 @@ static void *reader(void *arg)
 				log2bpp = (int)c.w[2];
 				width = (int)c.w[6];
 				height = (int)c.w[12];
+				asked_at = 0;
 				modeflags = 0;
 				for (int k = 17; k + 1 < 80 && c.w[k] != 0xFFFFFFFFu; k += 2)
 					switch (c.w[k]) {
@@ -165,7 +168,6 @@ static void *reader(void *arg)
 					case 16: modeflags = c.w[k + 1]; break;
 					}
 				row_bytes = ((width << log2bpp) >> 3) + extra;
-				pixel_shape(width, height);
 				send_report(R_MODE_SYNC, 0, 0, 0);
 				break;
 			}
@@ -604,6 +606,7 @@ bool mem_ok(uint32_t a, uint32_t len, bool write);
 void mem_copy_in(void *dst, uint32_t a, uint32_t len);
 void mem_copy_out(uint32_t a, const void *src, uint32_t len);
 void media_show_network(bool on);
+#include "../../engine/discs.h"
 void cmd_tty_dir(const char *host_dir);	/* mac/cmd.c */
 void root_show_hidden(bool show);
 static void show_hidden(bool on);
@@ -630,7 +633,7 @@ static bool integ_ready(void)
    RISC OS on Windows) */
 static bool integ_signal(const char *name)
 {
-	static const char *const s[] = { "drop", "refresh", "dragstart", "dragout", "clip-mac-new" };
+	static const char *const s[] = { "drop", "refresh", "dragstart", "dragout", "clip-mac-new", "mode" };
 	for (size_t i = 0; i < sizeof s / sizeof *s; i++)
 		if (!strcmp(name, s[i]))
 			return true;
@@ -658,31 +661,64 @@ static void integ_write(const char *name, const void *d, size_t n)
 	}
 }
 
-/* the task's flag word (its address in flag-at, hex), set to 1 after
+/* The task's flag word (its address in flag-at, hex), set to 1 after
    "ready": the task reads it at each poll and looks through IXFS for
    "ready" only when it's set (or every 5 s). Written only where the next
    word is the task's "FLWR", so an address left from before a restart is
    never written; it's data, never code, so Tarmac needs no word of it. */
-static void integ_flag(void)
+static uint32_t integ_words(void)
 {
 	char f[1100], s[16] = { 0 };
 	snprintf(f, sizeof f, "%s/flag-at", integ_dir);
 	int fd = open(f, O_RDONLY);
 	if (fd < 0) {
 		if (!integ_find("flag-at", f, sizeof f) || (fd = open(f, O_RDONLY)) < 0)
-			return;
+			return 0;
 	}
 	ssize_t got = read(fd, s, sizeof s - 1);
 	close(fd);
 	if (got <= 0)
-		return;
+		return 0;
 	uint32_t a = (uint32_t)strtoul(s, NULL, 16);
-	uint32_t magic = 0, one = 1;
+	uint32_t magic = 0;
 	if (!a || (a & 3) || !mem_ok(a, 8, true))
-		return;
+		return 0;
 	mem_copy_in(&magic, a + 4, 4);
-	if (magic == 0x52574C46u)
+	return magic == 0x52574C46u ? a : 0;
+}
+
+static void integ_flag(void)
+{
+	uint32_t a = integ_words(), one = 1;
+	if (a)
 		mem_copy_out(a, &one, 4);
+}
+
+/* The desktop's X eigen factor, as the task has it in the words after its
+   flag (the mode change on the socket doesn't give it), with the mode's size
+   it is for; -1 until the task has started. */
+static int ro_eigen(int *w, int *h)
+{
+	static uint32_t at;
+	static double looked;
+	uint32_t v[4];
+	if (at && (!mem_ok(at, 16, false) || (mem_copy_in(v, at, 16), v[1] != 0x52574C46u)))
+		at = 0;
+	if (!at) {
+		if (now_s_() - looked < 0.5 || !integ_ready())
+			return -1;
+		looked = now_s_();
+		at = integ_words();
+		if (!at || !mem_ok(at, 16, false)) {
+			at = 0;
+			return -1;
+		}
+		mem_copy_in(v, at, 16);
+	}
+	if (v[2] >> 16 != 0x4549u)
+		return -1;
+	*w = (int)(v[3] & 0xFFFF), *h = (int)(v[3] >> 16);
+	return (int)(v[2] & 0xFF);
 }
 
 /* a file RISC OS saved here: IXFS may have put its type on the name
@@ -1843,6 +1879,11 @@ static BOOL drop_from(NSPasteboard *pb, int x, int y)
 - (void)viewDidChangeBackingProperties
 {
 	[super viewDidChangeBackingProperties];
+	[self placeScreen];
+}
+
+- (void)placeScreen
+{
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
 	screen.frame = NSRectToCGRect([self screenRect]);
@@ -2299,6 +2340,55 @@ static unsigned short command_key(NSEvent *e)
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @end
 
+/* Settings > Drives on the Icon Bar: each disc RoMac knows, ticked when it
+   has an icon; unticking hides it, at later starts too (engine/discs.h) */
+@interface DiscMenu : NSObject <NSMenuDelegate>
+@end
+@implementation DiscMenu
+- (void)menuNeedsUpdate:(NSMenu *)menu
+{
+	/* the discs: the items before the first separator, made again */
+	while (menu.numberOfItems && !menu.itemArray[0].isSeparatorItem)
+		[menu removeItemAtIndex:0];
+	struct media_disc d[32];
+	int n = media_discs(d, 32);
+	if (!n) {
+		[menu insertItemWithTitle:@"No Drives" action:nil keyEquivalent:@"" atIndex:0];
+		return;
+	}
+	for (int i = n - 1; i >= 0; i--) {
+		NSString *label = [NSString stringWithUTF8String:d[i].label] ?: [NSString stringWithUTF8String:d[i].name];
+		NSMenuItem *it = [menu insertItemWithTitle:label action:@selector(toggleDisc:) keyEquivalent:@"" atIndex:0];
+		it.target = self;
+		it.representedObject = [NSString stringWithUTF8String:d[i].name];
+		it.state = d[i].hidden ? NSControlStateValueOff : NSControlStateValueOn;
+		NSString *sym = !strcmp(d[i].kind, "network") ? @"server.rack"
+			      : !strcmp(d[i].kind, "cd")      ? @"opticaldiscdrive"
+			      : !strcmp(d[i].kind, "image")   ? @"opticaldisc"
+			      : !strcmp(d[i].kind, "hard")    ? @"internaldrive"
+							      : @"externaldrive";
+		it.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil];
+		it.toolTip = [NSString stringWithFormat:@"%@ in RISC OS. Unticked, it has no icon on the icon bar, at later "
+							@"starts too; Filer windows already open on it still work.",
+							it.representedObject];
+	}
+}
+- (void)toggleDisc:(NSMenuItem *)item
+{
+	media_hide(((NSString *)item.representedObject).UTF8String, item.state == NSControlStateValueOn);
+}
+- (void)toggleHideNew:(NSMenuItem *)item
+{
+	media_hide_new(item.state != NSControlStateValueOn);
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item
+{
+	if (item.action == @selector(toggleHideNew:))
+		item.state = media_hide_new(-1) ? NSControlStateValueOn : NSControlStateValueOff;
+	return YES;
+}
+@end
+
 static bool shot_pending;	/* RUNWAY_SHOT: the screen has changed since the last one written */
 
 /* RUNWAY_EVENTS=SCRIPT (tools/runway-headless's -e format): input at given
@@ -2471,6 +2561,17 @@ static void run_events(void)
 			}
 		} else if (!strcmp(e->what, "full")) {
 			[NSApp.windows.firstObject toggleFullScreen:nil];
+		} else if (!strcmp(e->what, "screen")) {	/* "SECS screen N": the window to the middle of the Mac's Nth */
+			NSArray<NSScreen *> *all = NSScreen.screens;
+			NSWindow *w = NSApp.windows.firstObject;
+			if (e->a < (int)all.count) {
+				NSRect v = all[(NSUInteger)e->a].visibleFrame, f = w.frame;
+				[w setFrameOrigin:NSMakePoint(NSMidX(v) - f.size.width / 2, NSMidY(v) - f.size.height / 2)];
+				rw_log("window: moved to screen %d (%.0f pixels to a point), %.0fx%.0f", e->a,
+				       all[(NSUInteger)e->a].backingScaleFactor, f.size.width, f.size.height);
+			}
+		} else if (!strcmp(e->what, "settled")) {	/* as macOS saying the window's size has settled */
+			[(id)NSApp.delegate performSelector:@selector(zoomSettled)];
 		} else if (!strcmp(e->what, "mode")) {
 			send_report(R_RESIZE, (uint32_t)e->a, (uint32_t)e->b, 0);
 		}
@@ -2494,7 +2595,10 @@ static NSString *cpu_name(void);
 	int sized_w, sized_h;
 	NSView *statusBar;
 	bool full;		/* in macOS full screen */
-	int pre_w, pre_h;	/* the mode before it */
+	int pre_w, pre_h, pre_e;	/* the mode before it */
+	double linked;		/* when the display's refresh last came */
+	bool shown;		/* some of the window can be seen */
+	bool eigen_seen;	/* the task has been there since RISC OS started */
 	NSRect pre_frame;	/* and the window's frame */
 }
 
@@ -2503,19 +2607,76 @@ static NSString *cpu_name(void);
    RISC OS on Linux's start-up monitor file (Monitors.Other.UTM) takes any
    size. Halved until it fits the port's screen memory in 16M colours
    (64 MB from RISC OS 5.31-19). */
+static bool hires_on;		/* the HighResolution setting */
+static double hires_backing = 1;	/* the Mac pixels to a point where the window is */
+
+/* the eigen factors a desktop of w x h points should have: 0 in High
+   Resolution on a Retina screen, where it is twice as many pixels each way
+   (if they fit in the screen memory), and 1 otherwise */
+static int wanted_eigen(int w, int h)
+{
+	return hires_on && hires_backing >= 2 && (long)w * 2 * h * 2 * 4 <= 64L << 20 ? 0 : 1;
+}
+
+/* a mode of w x h pixels with eigen factors e, for a window area of win_w x
+   win_h points */
+static void request_pixels(int w, int h, int e, int win_w, int win_h)
+{
+	int ew = 0, eh = 0, now = ro_eigen(&ew, &eh);
+	if (now < 0)
+		e = 1;		/* the task that sets them isn't there (yet: hires_check) */
+	if (w < 320 || h < 200 || (w == width && h == height && (now < 0 || now == e)))
+		return;
+	asked_w = w, asked_h = h, asked_e = e;
+	asked_win_w = win_w, asked_win_h = win_h;
+	asked_at = now_s_();
+	if (rw_getenv("RUNWAY_STATUS"))
+		rw_log("window: asking RISC OS for a %dx%d desktop, eigen factors %d (the mode is %dx%d, %d)", w, h, e, width, height, now);
+	if (now >= 0 && now != e) {
+		/* SocketKVM's report has no eigen factors (its task keeps those in
+		   force): RoMac's own task sets them */
+		char m[64];
+		int n = snprintf(m, sizeof m, "%d %d %d %d\n", w, h, e, e);
+		integ_write("mode", m, (size_t)n);
+	} else
+		send_report(R_RESIZE, (uint32_t)w, (uint32_t)h, 0);
+}
+
 static void request_mode(int w, int h)
 {
 	int win_w = w, win_h = h;
 	w &= ~1;
+	int e = wanted_eigen(w, h);
+	if (e == 0)
+		w *= 2, h *= 2;
 	while ((long)w * h * 4 > 64L << 20)
 		w /= 2, h /= 2;
-	if (w < 320 || h < 200 || (w == width && h == height))
-		return;
-	asked_w = w, asked_h = h;
-	asked_win_w = win_w, asked_win_h = win_h;
-	if (rw_getenv("RUNWAY_STATUS"))
-		rw_log("window: asking RISC OS for a %dx%d desktop (the mode is %dx%d)", w, h, width, height);
-	send_report(R_RESIZE, (uint32_t)w, (uint32_t)h, 0);
+	request_pixels(w, h, e, win_w, win_h);
+}
+
+/* The size of a RISC OS pixel in points, from the mode's shape and its eigen
+   factors. True if it has changed. */
+static bool pix_update(void)
+{
+	int sw = 1, sh = 1, ew = 0, eh = 0;
+	display_pixel_shape(width, height, asked_w, asked_h, &sw, &sh);
+	int e = ro_eigen(&ew, &eh);
+	if (e < 0 || ew != width || eh != height)	/* the task hasn't said yet */
+		e = width == asked_w && height == asked_h ? asked_e : 1;
+	/* a High Resolution mode stays at half a point to a pixel until RISC OS
+	   leaves it: dragged to an ordinary screen, the window doubled in size
+	   until the new mode came */
+	static int half_w, half_h;
+	if (e == 0 && hires_backing >= 2)
+		half_w = width, half_h = height;
+	else if (e != 0 || width != half_w || height != half_h)
+		half_w = half_h = 0;
+	double k = half_w ? 0.5 : 1;
+	double w = sw * k, h = sh * k;
+	if (w == pix_w && h == pix_h)
+		return false;
+	pix_w = w, pix_h = h;
+	return true;
 }
 
 static double now_s_(void);
@@ -2663,15 +2824,22 @@ static double cpu_s(void)
 		[win setFrameOrigin:NSMakePoint(NSMidX(v) - f.size.width / 2, NSMidY(v) - f.size.height / 2)];
 	} else
 		[win center];
-	[win makeKeyAndOrderFront:nil];
+	bool behind = rw_getenv("RUNWAY_BEHIND") != NULL;	/* (tests: behind the other windows, not taking the focus) */
+	if (behind)
+		[win orderBack:nil];
+	else
+		[win makeKeyAndOrderFront:nil];
 	[win makeFirstResponder:view];
 	if (restored && refull)
 		[win toggleFullScreen:nil];
-	[NSApp activateIgnoringOtherApps:YES];
+	if (!behind)
+		[NSApp activateIgnoringOtherApps:YES];
 
 	t_last = now_s();
 	cpu_last = cpu_s();
 	t_start = t_last;
+	shown = true;		/* (windowDidChangeOcclusionState says when not) */
+	hires_backing = win.backingScaleFactor;
 	load_events();
 	/* Frames come from the display's refresh (60 or 120 Hz), which macOS
 	   keeps to time; a plain timer at 60 Hz was coalesced to 8-18 Hz,
@@ -2693,6 +2861,7 @@ static double cpu_s(void)
 
 - (void)frame:(id)link
 {
+	linked = now_s();
 	[self tick:nil];
 }
 
@@ -2702,6 +2871,15 @@ static int draw_n;
 - (void)tick:(NSTimer *)t
 {
 	double t0 = now_s();
+	/* the timer is for when the display's refresh doesn't come. With no
+	   one to see it, ten times a second will do: the clipboard, the lights
+	   and the tests' scripts */
+	static double timed;
+	if (t && t0 - linked < 0.05)
+		return;
+	if (t && !shown && !scripted && !rw_getenv("RUNWAY_SHOT") && t0 - timed < 0.1)
+		return;
+	timed = t0;
 	[self tick2];
 	double d = now_s() - t0;
 	draw_s += d;
@@ -2738,6 +2916,117 @@ static void sync_leds(double now)
 	}
 }
 
+/* the window's size for a mode RISC OS has changed to */
+- (void)fitWindow
+{
+	if (width > 0 && !full && (width != sized_w || height != sized_h)) {
+		sized_w = width;
+		sized_h = height;
+		NSRect f = win.frame;
+		NSRect c = [win contentRectForFrameRect:f];
+		bool held = now_s() < hold_frame_until;
+		if (held && width == req_w && height == req_h)
+			hold_frame_until = 0;	/* back in the mode it had before the restart */
+		/* the mode the window asked for: its own size (a drag or a
+		   zoom), so the window stays as it is, unless a program's
+		   mode had changed it meanwhile (a game's 320x256, then
+		   Escape to the desktop): then back to the size that asked */
+		bool asked = width == asked_w && height == asked_h;
+		bool own = asked && fabs(c.size.width - asked_win_w) < 1 &&
+		    fabs(c.size.height - [self barH] - asked_win_h) < 1;
+		if (own || held) {
+		} else {
+			/* a mode RISC OS chose (the monitor icon, a program), or
+			   the window's own again after one:
+			   the window's screen area at the mode's size, in
+			   points, shrunk only as far as the screen needs */
+			NSRect vis = win.screen.visibleFrame;
+			double title = f.size.height - c.size.height;
+			double dw = (double)width * pix_w, dh = (double)height * pix_h;
+			if (asked)
+				dw = asked_win_w, dh = asked_win_h;
+			double sc = fmin(1.0, fmin(vis.size.width / dw, (vis.size.height - title - [self barH]) / dh));
+			c.size = NSMakeSize(floor(dw * sc), floor(dh * sc) + [self barH]);
+			NSRect nf = [win frameRectForContentRect:c];
+			nf.origin.x = f.origin.x;
+			nf.origin.y = f.origin.y + f.size.height - nf.size.height;	/* the top stays */
+			/* and on the screen */
+			if (NSMaxX(nf) > NSMaxX(vis))
+				nf.origin.x = NSMaxX(vis) - nf.size.width;
+			if (nf.origin.x < vis.origin.x)
+				nf.origin.x = vis.origin.x;
+			if (nf.origin.y < vis.origin.y)
+				nf.origin.y = vis.origin.y;
+			if (NSMaxY(nf) > NSMaxY(vis))
+				nf.origin.y = NSMaxY(vis) - nf.size.height;
+			if (rw_getenv("RUNWAY_STATUS"))
+				rw_log("window: mode %dx%d from RISC OS: window %.0fx%.0f at %.0f,%.0f", width, height,
+				       nf.size.width, nf.size.height, nf.origin.x, nf.origin.y);
+			sizing_self = true;
+			[win setFrame:nf display:YES animate:NO];
+			sizing_self = false;
+		}
+	}
+}
+
+/* High Resolution: a mode to match when it's turned on or off, when the
+   window goes to a screen of another kind, and when RISC OS's desktop has
+   started (its first mode is an ordinary one) */
+- (void)hiresCheck
+{
+	hires_backing = win.backingScaleFactor;
+	int ew = 0, eh = 0, e = ro_eigen(&ew, &eh);
+	if (e < 0) {
+		eigen_seen = false;
+		return;
+	}
+	NSRect c = [win contentRectForFrameRect:win.frame];
+	int w = (int)c.size.width, h = (int)(c.size.height - [self barH]);
+	static int last_want = 1;
+	int want = wanted_eigen(w, h);
+	bool first = !eigen_seen;
+	if ((!first && want == last_want) || win.inLiveResize)
+		return;
+	/* not while the window is being dragged: it goes back and forth between
+	   two screens' kinds, and each would be a new mode */
+	if (!first && (NSEvent.pressedMouseButtons & 1) && !scripted)
+		return;
+	/* the size it asked for last, if RISC OS hasn't got to that mode yet: the
+	   window may not be at its own size until it does */
+	if (asked_at && now_s_() - asked_at < 2)
+		w = (int)asked_win_w, h = (int)asked_win_h;
+	eigen_seen = true;
+	last_want = want;
+	if (e == want || [self deferMode])
+		return;
+	rw_log("window: High Resolution %s: eigen factors %d (%.0f pixels to a point)", want ? "off" : "on", want, hires_backing);
+	sized_w = sized_h = 0;
+	request_mode(w, h);
+}
+
+- (void)toggleHires:(NSMenuItem *)item
+{
+	hires_on = !hires_on;
+	[NSUserDefaults.standardUserDefaults setBool:hires_on forKey:@"HighResolution"];
+	item.state = hires_on ? NSControlStateValueOn : NSControlStateValueOff;
+	[self hiresCheck];
+}
+
+/* Nothing is drawn while none of the window can be seen (it's minimised,
+   covered, or on another Space); RISC OS runs on. Then the latest screen at
+   once when it can be. */
+- (void)windowDidChangeOcclusionState:(NSNotification *)n
+{
+	bool s = (win.occlusionState & NSWindowOcclusionStateVisible) != 0;
+	if (s == shown)
+		return;
+	shown = s;
+	if (rw_getenv("RUNWAY_STATUS"))
+		rw_log("window: %s", s ? "seen again: drawing" : "none of it can be seen: not drawing");
+	if (s)
+		[self tick2];
+}
+
 - (void)tick2
 {
 	sync_leds(now_s());
@@ -2760,64 +3049,36 @@ static void sync_leds(double now)
 	[view dragoutStart];
 	bool changed;
 	id img = nil;	/* an IOSurface, or (classic) a CGImage */
-	if (classic_screen())
+	[self hiresCheck];
+	bool reshaped = pix_update();
+	if (reshaped) {
+		sized_w = sized_h = 0;
+		[view placeScreen];
+	}
+	/* Nothing seen: nothing drawn. And a screen at rest (no change, and no
+	   key or move, for half a second) is looked at 30 times a second, not
+	   120: looking for changes means reading all of it, a quarter of a core
+	   in High Resolution. The first change brings back every frame. */
+	static double last_change, last_look;
+	double look = now_s();
+	bool rest = look - last_change > 0.5 && look - last_input > 0.5;
+	if (!shown && !scripted && !rw_getenv("RUNWAY_SHOT"))
+		;
+	else if (rest && look - last_look < 0.03)
+		;
+	else if (last_look = look, classic_screen())
 		img = (__bridge_transfer id)grab_classic(&changed);
 	else
 		img = (__bridge id)grab(&changed);
 	if (img) {
+		last_change = look;
 		[view showScreen:img];
 		if (rw_getenv("RUNWAY_SHOT"))
 			shot_pending = true;
 		frames++;
-		if (width > 0 && !full && (width != sized_w || height != sized_h)) {
-			sized_w = width;
-			sized_h = height;
-			NSRect f = win.frame;
-			NSRect c = [win contentRectForFrameRect:f];
-			bool held = now_s() < hold_frame_until;
-			if (held && width == req_w && height == req_h)
-				hold_frame_until = 0;	/* back in the mode it had before the restart */
-			/* the mode the window asked for: its own size (a drag or a
-			   zoom), so the window stays as it is, unless a program's
-			   mode had changed it meanwhile (a game's 320x256, then
-			   Escape to the desktop): then back to the size that asked */
-			bool asked = width == asked_w && height == asked_h;
-			bool own = asked && fabs(c.size.width - asked_win_w) < 1 &&
-			    fabs(c.size.height - [self barH] - asked_win_h) < 1;
-			if (own || held) {
-			} else {
-				/* a mode RISC OS chose (the monitor icon, a program), or
-				   the window's own again after one:
-				   the window's screen area at the mode's size, in
-				   points, shrunk only as far as the screen needs */
-				NSRect vis = win.screen.visibleFrame;
-				double title = f.size.height - c.size.height;
-				double dw = (double)width * pix_w, dh = (double)height * pix_h;
-				if (asked)
-					dw = asked_win_w, dh = asked_win_h;
-				double sc = fmin(1.0, fmin(vis.size.width / dw, (vis.size.height - title - [self barH]) / dh));
-				c.size = NSMakeSize(floor(dw * sc), floor(dh * sc) + [self barH]);
-				NSRect nf = [win frameRectForContentRect:c];
-				nf.origin.x = f.origin.x;
-				nf.origin.y = f.origin.y + f.size.height - nf.size.height;	/* the top stays */
-				/* and on the screen */
-				if (NSMaxX(nf) > NSMaxX(vis))
-					nf.origin.x = NSMaxX(vis) - nf.size.width;
-				if (nf.origin.x < vis.origin.x)
-					nf.origin.x = vis.origin.x;
-				if (nf.origin.y < vis.origin.y)
-					nf.origin.y = vis.origin.y;
-				if (NSMaxY(nf) > NSMaxY(vis))
-					nf.origin.y = NSMaxY(vis) - nf.size.height;
-				if (rw_getenv("RUNWAY_STATUS"))
-					rw_log("window: mode %dx%d from RISC OS: window %.0fx%.0f at %.0f,%.0f", width, height,
-					       nf.size.width, nf.size.height, nf.origin.x, nf.origin.y);
-				sizing_self = true;
-				[win setFrame:nf display:YES animate:NO];
-				sizing_self = false;
-			}
-		}
 	}
+	if (img || reshaped)
+		[self fitWindow];
 	run_events();
 	double n = now_s();
 	/* RUNWAY_SHOT=FILE.png: the latest screen, written there at most each
@@ -3039,6 +3300,7 @@ static NSString *cpu_name(void)
 	full = true;
 	pre_w = width;
 	pre_h = height;
+	pre_e = pix_w < 1 ? 0 : 1;
 	pre_frame = win.frame;
 	statusBar.hidden = YES;
 	view.frame = win.contentView.bounds;
@@ -3126,7 +3388,7 @@ static NSString *cpu_name(void)
 	view.frame = NSMakeRect(0, [self barH], b.size.width, b.size.height - [self barH]);
 	sized_w = sized_h = 0;
 	if (pre_w > 0)
-		request_mode(pre_w, pre_h);
+		request_pixels(pre_w, pre_h, pre_e, (int)b.size.width, (int)(b.size.height - [self barH]));
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a
@@ -3856,6 +4118,8 @@ static void show_hidden(bool on)
 	if (full)
 		setenv("RUNWAY_WINDOW_FULL", "1", 1);
 	int w = full ? pre_w : width, h = full ? pre_h : height;
+	if ((full ? pre_e : pix_w < 1 ? 0 : 1) == 0)	/* (RISC OS starts in an ordinary mode: hiresCheck) */
+		w /= 2, h /= 2;
 	if (w >= 320 && h >= 240) {
 		snprintf(v, sizeof v, "%d", w);
 		setenv("RISC_OS_ROL_ScreenWidth", v, 1);
@@ -4010,18 +4274,38 @@ void macwin_run(void)
 				       @"stops at once and its programs' unsaved work is lost.";
 		confirm_item.state = [NSUserDefaults.standardUserDefaults boolForKey:@"ConfirmQuit"]
 					     ? NSControlStateValueOn : NSControlStateValueOff;
+		[NSUserDefaults.standardUserDefaults registerDefaults:@{ @"HighResolution" : @YES }];	/* (David, 27 December) */
+		NSMenuItem *hr = [setMenu addItemWithTitle:@"High Resolution (Retina)" action:@selector(toggleHires:) keyEquivalent:@""];
+		hr.toolTip = @"On a Retina screen, RISC OS draws with every one of its pixels: text, lines and windows are "
+			     @"the same size and sharper. Icons and pictures made for ordinary modes look as they did. "
+			     @"There are four times as many pixels to draw, so it's slower.";
+		const char *he = rw_getenv("RUNWAY_HIRES");	/* (for tests: the setting is the usual RoMac's too) */
+		hires_on = he ? atoi(he) != 0 : [NSUserDefaults.standardUserDefaults boolForKey:@"HighResolution"];
+		hr.state = hires_on ? NSControlStateValueOn : NSControlStateValueOff;
 		NSMenuItem *sb = [setMenu addItemWithTitle:@"Show Status Bar" action:@selector(toggleStatusBar:) keyEquivalent:@""];
 		sb.toolTip = @"The bar under RISC OS's screen: speed, load and the scale the screen is drawn at.";
 		[NSUserDefaults.standardUserDefaults registerDefaults:@{ @"ShowStatusBar" : @YES, @"ShowNetworkShares" : @YES }];
 		sb.state = [NSUserDefaults.standardUserDefaults boolForKey:@"ShowStatusBar"] ? NSControlStateValueOn
 											    : NSControlStateValueOff;
-		NSMenuItem *ns = [setMenu addItemWithTitle:@"Show Network Shares on the Icon Bar"
+		/* Drives on the Icon Bar: a tick for each disc (filled in as it
+		   opens, DiscMenu), then the settings for them all */
+		NSMenuItem *dm = [setMenu addItemWithTitle:@"Drives on the Icon Bar" action:nil keyEquivalent:@""];
+		NSMenu *discMenu = [[NSMenu alloc] initWithTitle:@"Drives on the Icon Bar"];
+		static DiscMenu *disc_menu;
+		disc_menu = [DiscMenu new];
+		discMenu.delegate = disc_menu;
+		[discMenu addItem:[NSMenuItem separatorItem]];
+		NSMenuItem *ns = [discMenu addItemWithTitle:@"Show Network Shares"
 						     action:@selector(toggleNetworkShares:)
 					      keyEquivalent:@""];
 		ns.toolTip = @"The Mac's network shares (from a NAS or another computer) get an icon on RISC OS's icon "
 			     @"bar, as its discs do. Off, only discs, cards and disc images do.";
 		ns.state = [NSUserDefaults.standardUserDefaults boolForKey:@"ShowNetworkShares"] ? NSControlStateValueOn
 											       : NSControlStateValueOff;
+		NSMenuItem *hn = [discMenu addItemWithTitle:@"Hide New Drives" action:@selector(toggleHideNew:) keyEquivalent:@""];
+		hn.target = disc_menu;
+		hn.toolTip = @"A drive RoMac hasn't seen before starts hidden: tick it here to give it an icon.";
+		dm.submenu = discMenu;
 		NSMenuItem *hf = [setMenu addItemWithTitle:@"Show Hidden Mac Files"
 						     action:@selector(toggleHiddenFiles:)
 					      keyEquivalent:@""];

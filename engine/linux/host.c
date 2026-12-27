@@ -24,6 +24,7 @@ pid_t host_gettid(void) { return (pid_t)syscall(SYS_gettid); }
 
 void host_exit_group(int status)
 {
+	code_stats_end();
 	rw_log("RISC OS exited, status %d", status & 255);
 	fflush(NULL);
 	syscall(SYS_exit_group, status);
@@ -49,6 +50,7 @@ int host_anon_file(const char *name, bool cloexec) { return memfd_create(name, c
 
 void host_futex_wake(gaddr a, int n) { syscall(SYS_futex, G(a), FUTEX_WAKE, n, NULL, NULL, 0); }
 
+void host_thread_end(struct gthread *t) { (void)t; }
 void host_thread_start(struct gthread *t) { (void)t; }
 
 void host_restart_self(void)

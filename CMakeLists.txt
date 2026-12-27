@@ -52,7 +52,7 @@ else()
   add_subdirectory(third_party/tarmac EXCLUDE_FROM_ALL)
 endif()
 
-set(RUNWAY_SHARED engine/main.c engine/display.c engine/appupdate.c engine/thread.c engine/seccomp.c engine/signal.c engine/procfs.c engine/stricthw.c)
+set(RUNWAY_SHARED engine/main.c engine/display.c engine/appupdate.c engine/thread.c engine/seccomp.c engine/signal.c engine/procfs.c engine/stricthw.c engine/sharefs.c)
 if(APPLE)
   add_executable(runway ${RUNWAY_SHARED}
     engine/mac/host.c engine/mem_packed.c engine/mac/syscall.c engine/mac/events.c engine/mac/sound.c engine/mac/media.c engine/mac/root.c engine/mac/battery.c engine/mac/risc3d.c engine/mac/hid.c engine/hid_fake.c engine/usbfs.c engine/mac/net.m engine/mac/cmd.c apps/romac/macwin.m apps/romac/appupdate.m)
@@ -101,7 +101,7 @@ elseif(WIN32)
   # RoWin (docs: the plan's "RoWin: the plan as of 22 November"): built with
   # MinGW-w64 GCC in MSYS2, as Tarmac is on Windows. procfs.c joins when
   # /proc is built on Windows.
-  add_executable(runway engine/main.c engine/display.c engine/appupdate.c engine/thread.c engine/seccomp.c engine/signal.c engine/stricthw.c
+  add_executable(runway engine/main.c engine/display.c engine/appupdate.c engine/thread.c engine/seccomp.c engine/signal.c engine/stricthw.c engine/sharefs.c
     engine/mem_packed.c engine/win/compat.c engine/win/host.c engine/win/syscall.c engine/win/events.c engine/win/kvm.c engine/win/sound.c engine/win/net.c engine/win/app.c engine/win/cmd.c engine/win/media.c engine/win/filecore.c engine/win/integ.c engine/win/update.c engine/win/appupdate.c
     engine/win/risc3d.c engine/win/hid.c engine/usbfs.c engine/hid_fake.c)
   target_include_directories(runway PRIVATE engine/win)

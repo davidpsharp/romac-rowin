@@ -17,6 +17,7 @@
  * futexes from condition variables.
  */
 #include "host.h"
+#include "sharefs.h"
 #include "usbfs.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -181,7 +182,6 @@ struct memfd {
 };
 static struct memfd memfds[NMEMFDS];
 uint64_t map_calls;	/* mmap2, munmap, mremap, mprotect: for the slow-path log */
-static unsigned nmemfds;
 static uint16_t fd_memfd[NPATHFDS];	/* memfds[n - 1], or 0 */
 
 static struct memfd *memfd_of(int fd)
@@ -246,7 +246,9 @@ static void memfd_first_map(int fd, uint32_t addr, uint64_t off)
 	m->shift = want;
 	if (pos >= 0)
 		lseek(fd, pos + want, SEEK_SET);
-	rw_log("memfd %d: kept %u bytes in, so its mapping at %08x lines up with host pages", fd, want, addr);
+	static int logged;
+	if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 100)
+		rw_log("memfd %d: kept %u bytes in, so its mapping at %08x lines up with host pages", fd, want, addr);
 }
 
 static void pathfd_dup(int from, int64_t to)
@@ -1106,6 +1108,29 @@ static void sa_out(const struct sockaddr_storage *h, socklen_t hlen, gaddr g, ga
 	put(glen, &n, 4);
 }
 
+/* ShareFS while another RoMac has its ports (sharefs.h) */
+static bool sharefs_drop(const struct sockaddr_in *to, socklen_t n)
+{
+	return sharefs_unplugged && to && n >= sizeof *to && to->sin_family == AF_INET && sharefs_port(ntohs(to->sin_port));
+}
+
+static int64_t bind_guest(int fd, const struct sockaddr *sa, socklen_t sl)
+{
+	int64_t r = R(bind(fd, sa, sl));
+	const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
+	int type = 0;
+	socklen_t tl = sizeof type;
+	if (r != -EADDRINUSE || sa->sa_family != AF_INET || !sharefs_port(ntohs(in->sin_port)) ||
+	    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || type != SOCK_DGRAM)
+		return r;
+	struct sockaddr_in lo = { .sin_len = sizeof lo, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	if (bind(fd, (struct sockaddr *)&lo, sizeof lo))
+		return r;
+	if (!atomic_exchange(&sharefs_unplugged, true))
+		fprintf(stderr, "runway: ShareFS: another program (another RoMac?) has its ports, so this one sees no shared discs\n");
+	return 0;
+}
+
 /* setsockopt and getsockopt: SOL_SOCKET's options have other numbers */
 static bool sockopt_in(int *level, int *name)
 {
@@ -1143,6 +1168,12 @@ struct arm_msghdr {
    is what reaches the machines next to the Mac. */
 static int64_t send_bcast(int fd, struct msghdr *h, int flags)
 {
+	if (sharefs_drop(h->msg_name, h->msg_namelen)) {
+		int64_t n = 0;
+		for (int i = 0; i < h->msg_iovlen; i++)
+			n += (int64_t)h->msg_iov[i].iov_len;
+		return n;
+	}
 	icmp_sent(fd, h);
 	int64_t r = R(sendmsg(fd, h, flags));
 	/* a ping to a neighbour that doesn't answer: macOS refuses the send
@@ -1526,9 +1557,21 @@ static int64_t do_memfd_create(uint32_t flags)
 	int fd = host_anon_file("romac-memfd", flags & 1 /* MFD_CLOEXEC */);
 	if (fd < 0)
 		return -errno;
-	if (fd < NPATHFDS && nmemfds < NMEMFDS) {
-		memfds[nmemfds] = (struct memfd){ false, 0 };
-		fd_memfd[fd] = (uint16_t)++nmemfds;
+	if (fd < NPATHFDS) {	/* an entry no descriptor has now */
+		static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+		static bool used[NMEMFDS + 1];
+		pthread_mutex_lock(&lk);
+		memset(used, 0, sizeof used);
+		for (int i = 0; i < NPATHFDS; i++)
+			used[fd_memfd[i]] = true;
+		unsigned m = 1;
+		while (m <= NMEMFDS && used[m])
+			m++;
+		if (m <= NMEMFDS) {
+			memfds[m - 1] = (struct memfd){ false, 0 };
+			fd_memfd[fd] = (uint16_t)m;
+		}
+		pthread_mutex_unlock(&lk);
 	}
 	return fd;
 }
@@ -2334,6 +2377,7 @@ void do_syscall(struct gthread *t, tarmac_user_state *s)
 	case ARM_NR_set_tls: s->tpidruro = a[0]; r = 0; break;
 	case ARM_NR_get_tls: r = s->tpidruro; break;
 	case ARM_NR_runway_stricthw: r = stricthw_call(a[0], a[1], a[2]); break;
+	case ARM_NR_runway_sharefs: r = sharefs_call(a[0], a[1], a[2]); break;
 	case ARM_NR_cacheflush: {
 		extern int inval_why;
 		inval_why = 1;
@@ -2888,7 +2932,7 @@ void do_syscall(struct gthread *t, tarmac_user_state *s)
 			break;
 		}
 		if (r == 0)
-			r = nr == ARM_NR_bind ? R(bind(I(0), (struct sockaddr *)&sa, sl))
+			r = nr == ARM_NR_bind ? bind_guest(I(0), (struct sockaddr *)&sa, sl)
 					      : R(connect(I(0), (struct sockaddr *)&sa, sl));
 		break;
 	}

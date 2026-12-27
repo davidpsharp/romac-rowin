@@ -51,7 +51,7 @@ extern "C" {
 
 #define TARMAC_VERSION_MAJOR 0
 #define TARMAC_VERSION_MINOR 3
-#define TARMAC_VERSION_PATCH 0
+#define TARMAC_VERSION_PATCH 2
 
 typedef struct tarmac tarmac;
 
@@ -368,7 +368,15 @@ int     tarmac_run(tarmac *cpu, int count);
 
 /* Make the current or next tarmac_run() return after the instruction it is
    executing. Safe to call from any thread, from callbacks, and from an
-   asynchronous signal handler on the thread running tarmac_run(). */
+   asynchronous signal handler on the thread running tarmac_run().
+   Each run clears the request as it ends, so one made just as a run ends
+   anyway may do no more than that. A host that stops a run to have something
+   done should set a flag of its own before it calls tarmac_stop(), and look
+   at the flag after each tarmac_run(), before the next. Both should be
+   sequentially consistent (the default for C++'s std::atomic and C's
+   atomic_store() and atomic_load()) or under a lock: a relaxed or plain
+   look may be made before the run's clearing is seen by other threads, and
+   miss both the flag and the stop. */
 void    tarmac_stop(tarmac *cpu);
 
 /* For a 32-bit processor with native code: false lets native
@@ -841,9 +849,11 @@ void    tarmac_set_armlet_chunks(tarmac *cpu, bool armlets);
    the ARM2, ARM250 and ARM3, 64 MB for the ARM610 and SA-110 and 128 MB
    for the Cortex-A72 (the most AArch64's branches reach); a
    chunk for every 3 KB of that, rounded down to a power of two (8,192 for
-   32 MB); 64 armlets a chunk. Each chunk holds about 1 KB besides. On
-   x86-64 the native code is twice that, as its code is 1.4 to 1.9 times
-   AArch64's for the same chunks.
+   32 MB); 64 armlets a chunk. Each chunk holds about 1.8 KB besides,
+   its memory touched only once the chunk is first used, so a cache bigger
+   than its code costs address space and little memory. On x86-64 the
+   native code is twice that, as its code is 1.4 to 1.9 times AArch64's
+   for the same chunks.
 
    tarmac_set_code_cache_size: a field of 0 keeps its default. Chunks are
        rounded down to a power of two, from 1,024 to 1,048,576; armlets
@@ -1033,18 +1043,33 @@ void    tarmac_invalidate_all_code(tarmac *cpu);
        fail with no callback. A page the page map doesn't give goes
        through the read and write callbacks with the monitor's lock held.
        CLREX, and every return from tarmac_run(), drop the reservation.
+       Processors sharing one also order their accesses as each other sees
+       them where the guest asks: DMB, DSB, ISB and CP15's barriers, and
+       the load-acquires and store-releases, are the host's own fences;
+       SWP and SWPB are atomic; and LDREXD, and LDRD and STRD at a multiple
+       of 8, are one access. All of this is so only of memory in the page
+       map: through the callbacks a plain store takes no lock, and may
+       come between another processor's STREX's or SWP's read and write.
+       So a host gives the memory processors share in the map, the
+       interpreter's too. With a flat map, STREX, STLEX and SWP still use
+       the physical map's write entries.
        Returns NULL if memory runs out.
    tarmac_monitor_destroy: once no processor uses it.
    tarmac_set_monitor: use `monitor` (NULL: the processor's own again),
-       between runs. The translated code goes, and the exclusives then run
-       in the interpreter. Returns false, changing nothing, for a processor
-       other than the A72.
+       between runs. The translated code goes. A processor given none pays
+       nothing for the above. Returns false, changing nothing, for a
+       processor other than the A72.
    tarmac_invalidate_code_shared, tarmac_invalidate_all_code_shared: as
        tarmac_invalidate_code and tarmac_invalidate_all_code, but callable
        from any thread, whether `cpu` is running or not: the request is
        noted, and `cpu` discards the code before it runs another chunk,
        staying in its run (a chunk already running finishes, as with
-       tarmac_stop()). Call it for each processor that may hold the code.
+       tarmac_stop()). Call it for each processor that may hold the code,
+       as a processor's stores discard only its own. It is a full fence, so
+       that a processor sharing a monitor that sees what the caller stores
+       after it, and then makes an ISB, runs the new code. It doesn't wait:
+       host memory about to be freed or used again must wait until each
+       processor has left its run or run another chunk.
    tarmac_physical_map_changed_shared: the host has changed or cleared
        entries of the physical map `cpu` uses (tarmac_set_physical_map),
        which processors may share, from any thread: `cpu` sets the same map

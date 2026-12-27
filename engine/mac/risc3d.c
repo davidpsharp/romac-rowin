@@ -72,7 +72,9 @@ static bool player_path(char *p, size_t n)
 }
 
 /* A folder an earlier RoMac left (one stopped by force, or that crashed):
-   gone, when no player answers at its socket. */
+   gone, when no player answers at its socket. Not one made in the last
+   minute: another RoMac's player may be about to make its sockets there
+   (its folder taken away, it could never draw). */
 static void sweep(const char *t)
 {
 	DIR *d = opendir(t);
@@ -82,6 +84,10 @@ static void sweep(const char *t)
 	while ((e = readdir(d)))
 		if (!strncmp(e->d_name, "romac-3d.", 9)) {
 			char p[PATH_MAX];
+			struct stat st;
+			snprintf(p, sizeof p, "%s/%s", t, e->d_name);
+			if (stat(p, &st) || time(NULL) - st.st_mtime < 60)
+				continue;
 			struct sockaddr_un sa = { .sun_family = AF_UNIX };
 			snprintf(sa.sun_path, sizeof sa.sun_path, "%s/%s/rol-3d-info", t, e->d_name);
 			int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -101,12 +107,17 @@ static void sweep(const char *t)
 	closedir(d);
 }
 
-/* the folder of the player's sockets, made once; a short path, as a
+/* the folder of the player's sockets, made once, or again if it has gone
+   (an earlier version of RoMac takes a new one away); a short path, as a
    socket file's name has room for 103 characters */
 static bool make_dir(void)
 {
-	if (dir[0])
+	if (dir[0] && access(dir, F_OK) == 0)
 		return true;
+	if (player > 0)		/* (one with nowhere to listen) */
+		kill(player, SIGTERM);
+	player = 0;
+	dir[0] = 0;
 	const char *t = getenv("TMPDIR");
 	sweep(t && *t && strlen(t) < 60 ? t : "/tmp");
 	snprintf(dir, sizeof dir, "%s/romac-3d.XXXXXX", t && *t && strlen(t) < 60 ? t : "/tmp");

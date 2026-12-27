@@ -59,7 +59,7 @@ PY
 ) &
 watch=$!
 ROMAC_RESOURCES="$res" ROMAC_DATA="$d/data" ROMAC_BIN="$bin" RUNWAY_DISPLAY=builtin ROMAC_DISPLAY=builtin \
-RUNWAY_NO_MEDIA=1 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" \
+RUNWAY_NO_MEDIA=1 RUNWAY_HIRES=0 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" \
 	timeout $((limit + 60)) "$res/romac" >"$d/out" 2>&1 </dev/null || true
 kill $watch 2>/dev/null || true
 python3 - "$d/shots" <<'PY'

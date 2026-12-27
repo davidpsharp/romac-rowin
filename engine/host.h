@@ -30,6 +30,8 @@ int host_anon_file(const char *name, bool cloexec);
 void host_futex_wake(gaddr a, int n);
 /* Called on each new guest thread's host thread before it runs. */
 void host_thread_start(struct gthread *t);
+/* And as it ends, off the thread list, so nothing will wake it again. */
+void host_thread_end(struct gthread *t);
 /* Restart RISC OS: run this program again from the start, with the same
    arguments and environment and only standard input, output and error kept
    open; in the same process where the host can (the Mac), so whatever started

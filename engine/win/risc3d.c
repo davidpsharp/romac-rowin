@@ -634,7 +634,7 @@ int64_t risc3d_win_connect(const char *name, size_t len, struct sockaddr_un *out
 		if (p) {
 			static bool said;
 			if (!said)
-				rw_log("3d: drawing with the PC's GPU (rowin-3d, process %lu)", GetProcessId(p));
+				rw_log("3d: drawing with rowin-3d (process %lu)", GetProcessId(p));
 			said = true;
 			CloseHandle(p);	/* (the job keeps it; it ends when RISC OS closes the socket) */
 			r = 0;

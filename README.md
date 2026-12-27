@@ -41,6 +41,8 @@ So RISC OS uses your computer's own storage, network, cloud drives and graphics 
 | Install | Unzip, drag to Applications | Unzip somewhere you can write to (not Program Files), run `RoWin.exe` |
 | First open | System Settings → Privacy & Security → **Open Anyway** | SmartScreen: **More info** → **Run anyway** |
 
+There's also an experimental RoWin for Windows 11 on Arm PCs, tested so far only in a virtual machine.
+
 Neither app is signed with a paid certificate yet, hence the one-time check. Problems?
 **Help → Report a Problem…** in either app.
 

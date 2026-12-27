@@ -113,6 +113,8 @@ int host_anon_file(const char *name, bool cloexec)
 
 void host_thread_start(struct gthread *t)
 {
+	if (t->wake_fd[1] > 0)
+		return;		/* (thread_start's, before thread_run's) */
 	if (pipe(t->wake_fd) == 0)
 		for (int i = 0; i < 2; i++) {
 			fcntl(t->wake_fd[i], F_SETFD, FD_CLOEXEC);
@@ -126,6 +128,15 @@ void host_thread_start(struct gthread *t)
 			t->wake_fd[i] = hi;
 			fcntl(hi, F_SETFL, O_NONBLOCK);
 		}
+	}
+}
+
+void host_thread_end(struct gthread *t)
+{
+	for (int i = 0; i < 2; i++) {
+		if (t->wake_fd[i] > 0)
+			close(t->wake_fd[i]);
+		t->wake_fd[i] = 0;
 	}
 }
 

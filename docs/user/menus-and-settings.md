@@ -31,9 +31,12 @@ Details** copies them, for a problem report.
 | **RISC OS Mouse Button Order** | On | Middle button Menu, right button Adjust, as on RISC OS. Turn off for a mouse with no middle button: right becomes Menu | Both |
 | **Confirm Before Quitting** | On | Closing the window or quitting asks first, as RISC OS stops at once and unsaved work in its programs is lost. The question's "Don't ask again" turns it off | Both |
 | **Show Status Bar** | On | The bar under RISC OS's screen with its speed, load, mode and scale | Both (RoWin: View menu) |
+| **High Resolution** | On | RISC OS draws with every pixel of a Retina or 4K-class screen: the same size, much sharper (see [High Resolution](using.md#high-resolution)) | Both |
 | **Show Hidden Mac Files** / **Show Hidden Windows Files** | Off | Shows the files the Finder or Explorer hides in RISC OS's Filer windows | Both |
-| **Show Network Shares on the Icon Bar** | On | Your computer's network shares as discs on RISC OS's icon bar | Both |
-| **Show Local Drives on the Icon Bar** | On | The PC's own drives (C: and others) on the icon bar | RoWin |
+| **Drives on the Icon Bar** | Every drive ticked | A tick for each drive your computer has: untick one to take its icon off the icon bar, for good (see [Choosing which drives appear](files-and-discs.md#choosing-which-drives-appear)) | Both |
+| **Drives on the Icon Bar → Show Network Shares** | On | Your computer's network shares as discs on RISC OS's icon bar | Both |
+| **Drives on the Icon Bar → Show Local Drives** | On | The PC's own drives (C: and others) on the icon bar | RoWin |
+| **Drives on the Icon Bar → Hide New Drives** | Off | A drive the app hasn't seen before starts hidden, until you tick it | Both |
 | **Auto-Hide the Menu Bar** | Off | Hides the menu bar until the pointer reaches the top of the window | RoWin |
 | **RiSH Shell** | PowerShell | Whether RiSH's terminal uses PowerShell or Command Prompt | RoWin |
 | **Check for New Versions at Start** | On | Looks for a new version of the app each time it starts (see [Updates](updates.md)) | Both |

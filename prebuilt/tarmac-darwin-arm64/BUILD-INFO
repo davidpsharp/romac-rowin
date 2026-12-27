@@ -1,7 +1,7 @@
-Tarmac 0.3.0
-describe v0.3.0-297-gbcb20ca
-branch main
-commit bcb20caff3317ee9f8acdede9bcf3bdc01ec08b3
+Tarmac 0.3.2
+describe v0.3.2-0-g66d17ff
+branch release-0.3.2
+commit 66d17ff0819c8505d3b5271956072a9efe0bd8c1
 source https://davidsharp.com/tarmac
 processors a72
-built 2026-12-18 18:49 UTC on darwin arm64
+built 2026-12-27 15:23 UTC on darwin arm64

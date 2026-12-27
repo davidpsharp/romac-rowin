@@ -41,6 +41,7 @@
 #include <dwmapi.h>
 #include "host.h"
 #include "win.h"
+#include "../discs.h"
 #include "display.h"
 #include "appupdate_win.h"
 #include <errno.h>
@@ -95,12 +96,15 @@ static HWND hwnd;
 #define IDM_EXACT 0x1170	/* Settings > Exact Instruction Counting */
 #define IDM_SHARES 0x1100	/* Show Network Shares on the Icon Bar */
 #define IDM_LOCAL 0x1120	/* Show Local Drives on the Icon Bar */
+#define IDM_HIDENEW 0x1180	/* Settings > Drives on the Icon Bar > Hide New Drives */
+#define IDM_DISC0 0x1200	/* ... and each disc (up to 32) */
 #define IDM_HIDEMENU 0x1130	/* Auto-Hide the Menu Bar */
 #define IDM_UPDCHECK 0x1140	/* Help > Check for a New Version… */
 #define IDM_UPDSTART 0x1150	/* Settings > Check for New Versions at Start */
 #define IDM_SCALE0 0x1110	/* View > Screen Scale: as Windows's display setting */
 #define IDM_SCALE1 0x1111	/* 1x: each RISC OS pixel one of the screen's */
 #define IDM_SCALE2 0x1112	/* 2x */
+#define IDM_HIRES 0x1190	/* Settings > High Resolution */
 #define STATUS_TIMER 1
 #define INTEG_TIMER 2	/* win/integ.c's polling */
 #define UPDATE_TIMER 9	/* the check for a new version, a little after the start */
@@ -110,6 +114,9 @@ static void strip_hide(void);
 static bool remember;		/* the window's place is kept (not for tests) */
 static WINDOWPLACEMENT pre_full;	/* where it was before full screen */
 static HMENU menubar;		/* (taken away in full screen) */
+static HMENU disc_menu;		/* Settings > Drives on the Icon Bar (filled in as it opens) */
+static struct media_disc menu_discs[32];
+static int nmenu_discs;
 static bool show_status = true;	/* the status bar (StatusBar setting) */
 /* the Settings menu's, as RoMac's (HKCU\\Software\\RoWin) */
 static bool ro_order = true;	/* RISCOSButtonOrder: middle Menu, right Adjust */
@@ -121,9 +128,13 @@ static volatile double hint_until;	/* full screen's "how to leave" shown until t
 const char *win_engine = "native JIT";	/* Tarmac's engine, for the status bar (main.c) */
 static volatile LONG paint_frames;	/* frames drawn, for the status bar */
 
+static volatile uint64_t last_input;	/* when RISC OS was last sent a key or a move */
+
 static void send_report(int reason, uint32_t a, uint32_t b, uint32_t c)
 {
 	struct report r = { reason, a, b, c };
+	if (reason != R_MODE_SYNC && reason != R_VERSION)
+		last_input = win_clock_ns(1);
 	win_seq_send(kvm, &r, sizeof r);
 }
 
@@ -627,6 +638,10 @@ static void *kvm_thread(void *arg)
 				strip_shot(e->name);
 			else if (!strcmp(e->what, "hidemenu") && hwnd)	/* "hidemenu 0|1": the setting, saved */
 				PostMessageW(hwnd, WM_ROWIN_TEST, 5, e->a);
+			else if (!strcmp(e->what, "scale") && hwnd)	/* "scale 0|1|2": Screen Scale, unsaved */
+				PostMessageW(hwnd, WM_ROWIN_TEST, 6, e->a);
+			else if (!strcmp(e->what, "hires") && hwnd)	/* "hires 0|1": High Resolution, unsaved */
+				PostMessageW(hwnd, WM_ROWIN_TEST, 7, e->a);
 			rw_log("screen: %.1fs %s", t - t0, e->what);
 		}
 		if (interval > 0 && t - last >= interval) {
@@ -721,6 +736,27 @@ static int scale_mode;
 static double screen_scale(HWND h)
 {
 	return scale_mode ? scale_mode : scale_of(h);
+}
+
+/* Settings > High Resolution (HighResolution), as RoMac's: RISC OS's desktop
+   with eigen factors 0, twice as many pixels each way for the same size.
+   For a scale of 175% and up (Windows's, or Screen Scale 2x): a pixel of the
+   screen each up to 250%, which is a little bigger than Windows's scale at
+   175% and always sharp. The size of its pixels, or 0 where it can't be. */
+static bool hires_on = true;
+static bool in_move;		/* the window is being dragged or sized */
+static double hires_scale(HWND h)
+{
+	double sc = screen_scale(h);
+	return sc < 1.74 ? 0 : sc < 2.5 ? 1 : sc / 2;
+}
+
+/* the eigen factors a desktop filling cw x ch of the screen's pixels should
+   have: 0 in High Resolution, if it fits in the screen memory */
+static int wanted_eigen(HWND h, int cw, int ch)
+{
+	double p = hires_scale(h);
+	return hires_on && p > 0 && (double)cw / p * (ch / p) * 4 <= 64.0 * 1024 * 1024 ? 0 : 1;
 }
 
 static bool held[0x200];
@@ -863,7 +899,7 @@ static void wheel(int *acc, int delta, uint32_t more, uint32_t less)
 }
 
 /* the last desktop size request_mode asked RISC OS for (the window's) */
-static int asked_w, asked_h;
+static int asked_w, asked_h, asked_e = 1;	/* (and its eigen factors) */
 
 /* the window's client area for a mode: its pixels, in the shape a monitor
    gave them, as RoMac's (display_pixel_shape): the old low-resolution modes
@@ -882,29 +918,69 @@ static void client_size(int w, int h, int *cw, int *ch)
    does when its window changes size: SocketKVM's resize report. RISC OS on
    Linux's start-up monitor file takes any size; halved until it fits the
    screen memory in 16M colours (64 MB). */
-static void request_mode(int w, int h)
+static void request_mode(int w, int h, int e)
 {
+	int ew, eh, now = integ_eigen(&ew, &eh);
 	w &= ~1;
-	while ((long)w * h * 4 > 64L << 20)
+	while ((long long)w * h * 4 > 64LL << 20)
 		w /= 2, h /= 2;
 	pthread_mutex_lock(&scr_lock);
 	bool same = w == width && h == height;
 	pthread_mutex_unlock(&scr_lock);
-	if (w < 320 || h < 200 || same)
+	if (w < 320 || h < 200 || (same && (now < 0 || now == e)))
 		return;
-	rw_log("screen: asking RISC OS for %dx%d", w, h);
-	asked_w = w, asked_h = h;
-	send_report(R_RESIZE, (uint32_t)w, (uint32_t)h, 0);
+	rw_log("screen: asking RISC OS for %dx%d%s", w, h, e ? "" : " (High Resolution)");
+	asked_w = w, asked_h = h, asked_e = e;
+	if (now >= 0 && now != e) {
+		/* SocketKVM's report has no eigen factors (its task keeps those
+		   in force): RoWin's own task sets them */
+		char m[64];
+		int n = snprintf(m, sizeof m, "%d %d %d %d\n", w, h, e, e);
+		integ_write_mode(m, (size_t)n);
+	} else
+		send_report(R_RESIZE, (uint32_t)w, (uint32_t)h, 0);
 }
 
+static int hires_last = 1;	/* the eigen factors last wanted (hires_check) */
 static void resized(HWND h)
 {
 	RECT rc;
-	double sc = screen_scale(h);
+	int ew, eh;
 	if (!IsIconic(h)) {
 		screen_rect(h, &rc);
-		request_mode((int)(rc.right / sc + 0.5), (int)(rc.bottom / sc + 0.5));
+		/* (ordinary until RISC OS's desktop and its task have started) */
+		int e = integ_eigen(&ew, &eh) < 0 ? 1 : wanted_eigen(h, rc.right, rc.bottom);
+		hires_last = e;
+		double sc = e ? screen_scale(h) : hires_scale(h);
+		request_mode((int)(rc.right / sc + 0.5), (int)(rc.bottom / sc + 0.5), e);
 	}
+}
+
+/* High Resolution: a mode to match when it's turned on or off, when the
+   window has gone to a screen of another scale, and when RISC OS's desktop
+   has started (its first mode is an ordinary one). Not in the middle of a
+   drag, whose end does it. */
+static void hires_check(HWND h)
+{
+	static bool seen;
+	int ew, eh, e = integ_eigen(&ew, &eh);
+	if (e < 0) {
+		seen = false;
+		return;
+	}
+	if (in_move || IsIconic(h))
+		return;
+	RECT rc;
+	screen_rect(h, &rc);
+	int want = wanted_eigen(h, rc.right, rc.bottom);
+	if (seen && want == hires_last)
+		return;
+	seen = true;
+	hires_last = want;
+	if (e == want)
+		return;
+	rw_log("screen: High Resolution %s (scale %.0f%%)", want ? "off" : "on", screen_scale(h) * 100);
+	resized(h);
 }
 
 static void fit_window(HWND h)
@@ -917,6 +993,15 @@ static void fit_window(HWND h)
 	int cw, ch;
 	client_size(w, ht, &cw, &ch);
 	double sc = screen_scale(h);
+	int ew, eh, e = integ_eigen(&ew, &eh);
+	/* the mode asked for has the eigen factors asked for (the task's word may
+	   still be the last mode's, of the same size); others as the task says */
+	if (w == asked_w && ht == asked_h)
+		e = asked_e;
+	else if (e < 0 || ew != w || eh != ht)
+		e = 1;
+	if (e == 0)
+		sc = hires_scale(h) > 0 ? hires_scale(h) : sc / 2;
 	/* the mode's size, shrunk only as far as the screen's work area needs
 	   (a mode RISC OS chose can be bigger than the monitor), and kept on the
 	   screen, as RoMac's (the picture then keeps its shape: pic_rect) */
@@ -1567,6 +1652,11 @@ static void read_settings(void)
 	win_show_hidden = show_hidden;
 	if (reg_get(L"ScreenScale", &v, sizeof v) && v <= 2)
 		scale_mode = (int)v;
+	if (reg_get(L"HighResolution", &v, sizeof v))
+		hires_on = v != 0;
+	const char *hr = rw_getenv("RUNWAY_HIRES");	/* 0|1 overrides it (tests) */
+	if (hr)
+		hires_on = atoi(hr) != 0;
 	if (reg_get(L"HideMenuBar", &v, sizeof v))
 		hide_menu = v != 0;
 	if (reg_get(L"ShowNetworkShares", &v, sizeof v))
@@ -1640,12 +1730,13 @@ static void make_menus(HWND h)
 	CheckMenuRadioItem(sc, IDM_SCALE0, IDM_SCALE2, IDM_SCALE0 + scale_mode, MF_BYCOMMAND);
 	AppendMenuW(view, MF_POPUP, (UINT_PTR)sc, L"Screen S&cale");
 	AppendMenuW(set, MF_STRING | (hide_menu ? MF_CHECKED : 0), IDM_HIDEMENU, L"&Auto-Hide the Menu Bar");
+	AppendMenuW(set, MF_STRING | (hires_on ? MF_CHECKED : 0), IDM_HIRES, L"Hi&gh Resolution");
 	AppendMenuW(set, MF_SEPARATOR, 0, NULL);
 	AppendMenuW(set, MF_STRING | (ro_order ? MF_CHECKED : 0), IDM_BUTTONS, L"RISC OS &Mouse Button Order");
 	AppendMenuW(set, MF_STRING | (confirm_quit ? MF_CHECKED : 0), IDM_CONFIRM, L"&Confirm Before Quitting");
 	AppendMenuW(set, MF_STRING | (show_hidden ? MF_CHECKED : 0), IDM_HIDDEN, L"Show &Hidden Windows Files");
-	AppendMenuW(set, MF_STRING | (show_shares ? MF_CHECKED : 0), IDM_SHARES, L"Show &Network Shares on the Icon Bar");
-	AppendMenuW(set, MF_STRING | (show_local ? MF_CHECKED : 0), IDM_LOCAL, L"Show &Local Drives on the Icon Bar");
+	disc_menu = CreatePopupMenu();
+	AppendMenuW(set, MF_POPUP, (UINT_PTR)disc_menu, L"&Drives on the Icon Bar");
 	AppendMenuW(set, MF_STRING | (untested_on() ? MF_CHECKED : 0), IDM_UNTESTED, L"Allow &Untested RISC OS Updates");
 	AppendMenuW(set, MF_STRING | (update_check_on() ? MF_CHECKED : 0), IDM_UPDSTART, L"Check for New &Versions at Start");
 	AppendMenuW(set, MF_STRING | (strict_next() ? MF_CHECKED : 0), IDM_STRICT, L"S&trict Hardware Mode");
@@ -1669,6 +1760,38 @@ static void make_menus(HWND h)
 	AppendMenuW(menubar, MF_POPUP, (UINT_PTR)set, L"&Settings");
 	AppendMenuW(menubar, MF_POPUP, (UINT_PTR)help, L"&Help");
 	SetMenu(h, menubar);
+}
+
+/* Settings > Drives on the Icon Bar, as it opens: a tick for each disc
+   RoWin knows (unticked: hidden, at later starts too; engine/discs.h), then
+   the settings for them all */
+static void fill_disc_menu(void)
+{
+	while (GetMenuItemCount(disc_menu) > 0)
+		DeleteMenu(disc_menu, 0, MF_BYPOSITION);
+	nmenu_discs = media_discs(menu_discs, 32);
+	if (!nmenu_discs)
+		AppendMenuW(disc_menu, MF_STRING | MF_GRAYED, 0, L"No Drives");
+	for (int i = 0; i < nmenu_discs; i++) {
+		const struct media_disc *d = &menu_discs[i];
+		wchar_t t[160];
+		int w = MultiByteToWideChar(CP_UTF8, 0, d->label, -1, t, 100);
+		if (w <= 0)
+			_snwprintf(t, 100, L"%hs", d->name);
+		if (d->off)
+			wcscat(t, !strcmp(d->kind, "network") ? L"  (Show Network Shares is off)" : L"  (Show Local Drives is off)");
+		/* (& would underline the next letter) */
+		for (wchar_t *a = t; (a = wcschr(a, L'&')); a += 2) {
+			memmove(a + 1, a, (wcslen(a) + 1) * sizeof *a);
+			if (wcslen(t) >= 158)
+				break;
+		}
+		AppendMenuW(disc_menu, MF_STRING | (d->hidden ? 0 : MF_CHECKED) | (d->off ? MF_GRAYED : 0), IDM_DISC0 + i, t);
+	}
+	AppendMenuW(disc_menu, MF_SEPARATOR, 0, NULL);
+	AppendMenuW(disc_menu, MF_STRING | (show_shares ? MF_CHECKED : 0), IDM_SHARES, L"Show &Network Shares");
+	AppendMenuW(disc_menu, MF_STRING | (show_local ? MF_CHECKED : 0), IDM_LOCAL, L"Show &Local Drives");
+	AppendMenuW(disc_menu, MF_STRING | (media_hide_new(-1) ? MF_CHECKED : 0), IDM_HIDENEW, L"&Hide New Drives");
 }
 
 static void tick_item(UINT id, bool on)
@@ -2400,6 +2523,8 @@ static void show_log(HWND h)
    then appears where RISC OS's is. After Ctrl+Alt, a click on the window
    captures it again. */
 static bool captured, released_by_user;
+static bool abs_have;		/* a position-giving mouse's last, while captured */
+static LONG abs_x, abs_y;
 static int swallow_button = -1;	/* that click: its up isn't sent either */
 static double rel_fx, rel_fy;	/* parts of a RISC OS pixel not sent yet */
 
@@ -2446,6 +2571,7 @@ static void capture_mouse(HWND h)
 		return;
 	captured = true;
 	rel_fx = rel_fy = 0;
+	abs_have = false;
 	RECT rc;
 	screen_rect(h, &rc);
 	POINT c = { (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2 };
@@ -2536,15 +2662,39 @@ static void raw_move(HWND h, LPARAM lp)
 		return;
 	if (ri.data.mouse.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_DOWN)
 		right_no_middle = no_middle(ri.header.hDevice);
-	if (!captured || (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE))
+	if (!captured)
 		return;
+	LONG mx = ri.data.mouse.lLastX, my = ri.data.mouse.lLastY;
+	/* a device giving where it is, not how far it went (a VM's tablet, as
+	   UTM's; Remote Desktop): its moves are the differences, in desktop
+	   pixels (it stops at the edges of the host's screen) */
+	if (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
+		static bool logged;
+		bool virt = (ri.data.mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+		int cx = GetSystemMetrics(virt ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+		int cy = GetSystemMetrics(virt ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+		LONG px = MulDiv(mx, cx, 65535), py = MulDiv(my, cy, 65535);
+		if (!logged) {
+			logged = true;
+			rw_log("mouse: a device giving positions (a tablet, a VM's or Remote Desktop's): moves from their differences");
+		}
+		if (ri.data.mouse.usButtonFlags && !mx && !my)
+			return;	/* (a button alone) */
+		if (!abs_have) {
+			abs_have = true;
+			abs_x = px, abs_y = py;
+			return;
+		}
+		mx = px - abs_x, my = py - abs_y;
+		abs_x = px, abs_y = py;
+	}
 	RECT rc;
 	screen_rect(h, &rc);
 	pthread_mutex_lock(&scr_lock);
 	int w = width, ht = height;
 	pthread_mutex_unlock(&scr_lock);
-	rel_fx += rc.right > 0 && w > 0 ? (double)ri.data.mouse.lLastX * w / rc.right : ri.data.mouse.lLastX;
-	rel_fy += rc.bottom > 0 && ht > 0 ? (double)ri.data.mouse.lLastY * ht / rc.bottom : ri.data.mouse.lLastY;
+	rel_fx += rc.right > 0 && w > 0 ? (double)mx * w / rc.right : mx;
+	rel_fy += rc.bottom > 0 && ht > 0 ? (double)my * ht / rc.bottom : my;
 	int dx = (int)rel_fx, dy = (int)rel_fy;
 	rel_fx -= dx;
 	rel_fy -= dy;
@@ -2897,6 +3047,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 			status_tick(h);
 		else if (wp == INTEG_TIMER) {
 			integ_tick();
+			hires_check(h);
 			capture_check(h);
 			sync_leds(h);
 		}
@@ -2928,9 +3079,36 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 			strip_show();
 		else if (wp == 5)
 			set_hide_menu(h, lp != 0);
+		else if (wp == 6) {
+			scale_mode = lp >= 0 && lp <= 2 ? (int)lp : 0;
+			force_draw = 1;
+			resized(h);
+		} else if (wp == 7) {
+			hires_on = lp != 0;
+			hires_check(h);
+		}
 		return 0;
+	case WM_INITMENUPOPUP:
+		if ((HMENU)wp == disc_menu)
+			fill_disc_menu();
+		if (GetMenuState((HMENU)wp, IDM_HIRES, MF_BYCOMMAND) != (UINT)-1) {
+			/* says what it needs where it can't do anything */
+			bool can = hires_scale(h) > 0;
+			ModifyMenuW((HMENU)wp, IDM_HIRES, MF_BYCOMMAND | MF_STRING | (hires_on ? MF_CHECKED : 0), IDM_HIRES,
+				    can ? L"Hi&gh Resolution" : L"Hi&gh Resolution (needs Screen Scale 2×)");
+		}
+		break;
 	case WM_COMMAND:
+		if (LOWORD(wp) >= IDM_DISC0 && LOWORD(wp) < IDM_DISC0 + nmenu_discs) {
+			const struct media_disc *d = &menu_discs[LOWORD(wp) - IDM_DISC0];
+			media_hide(d->name, !d->hidden);
+			return 0;
+		}
 		switch (LOWORD(wp)) {
+		case IDM_HIDENEW:
+			media_hide_new(!media_hide_new(-1));
+			rw_log("settings: new discs %s", media_hide_new(-1) ? "hidden" : "shown");
+			return 0;
 		case IDM_QUIT: quit_reason = "Quit RoWin in the File menu"; PostMessageW(h, WM_CLOSE, 0, 0); return 0;
 		case IDM_RESTART: restart_ask(h); return 0;
 		case IDM_BUTTONS:
@@ -2978,6 +3156,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 				ask(h, L"RoWin is already looking", L"A check or a download for a new version is on its way.", NULL, 0, 0,
 				    NULL, NULL, TD_INFORMATION_ICON);
 			return 0;
+		case IDM_HIRES:
+			hires_on = !hires_on;
+			put_bool(L"HighResolution", hires_on);
+			tick_item(IDM_HIRES, hires_on);
+			rw_log("settings: High Resolution %s", hires_on ? "on" : "off");
+			hires_check(h);
+			return 0;
 		case IDM_HIDEMENU: set_hide_menu(h, !hide_menu); return 0;
 		case IDM_REPORT: report_problem(h); return 0;
 		case IDM_EXTLOG: extlog_toggle(h); return 0;
@@ -3018,7 +3203,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 		return 0;
 	}
 	/* the desktop follows the window: when a drag ends, or on maximise and restore */
+	case WM_ENTERSIZEMOVE:
+		in_move = true;
+		break;
 	case WM_EXITSIZEMOVE:
+		in_move = false;
 		resized(h);
 		save_window(h);
 		return 0;
@@ -3182,6 +3371,23 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 	return DefWindowProcW(h, m, wp, lp);
 }
 
+/* Can any of the window be seen? Not when it's minimised, on another
+   virtual desktop (cloaked), or wholly under other windows (nothing left to
+   draw in). RISC OS runs on. */
+static bool window_seen(HWND h)
+{
+	if (IsIconic(h))
+		return false;
+	DWORD cloaked = 0;
+	if (SUCCEEDED(DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof cloaked)) && cloaked)
+		return false;
+	HDC dc = GetDC(h);
+	RECT r;
+	int k = GetClipBox(dc, &r);
+	ReleaseDC(h, dc);
+	return k != NULLREGION;
+}
+
 /* Drawing, in step with the display: each frame after Windows's compositor
    has shown the last (DwmFlush), not on a timer, so motion is even.
    RUNWAY_PAINT_LOG=1 reports frames and drawing time each second. */
@@ -3194,12 +3400,36 @@ static void *paint_thread(void *arg)
 	for (;;) {
 		if (FAILED(DwmFlush()))
 			Sleep(16);	/* no compositor (a hidden desktop) */
-		if (IsIconic(h))
+		/* none of it seen: nothing drawn, and the latest at once when
+		   it can be */
+		static bool shown = true;
+		bool s = window_seen(h);
+		if (s != shown) {
+			shown = s;
+			if (s)
+				force_draw = 1;
+			static int said;	/* (the first few: a busy desktop would fill the log) */
+			if (log || said++ < 6)
+				rw_log("screen: %s", s ? "seen again: drawing" : "none of it can be seen: not drawing");
+		}
+		if (!s) {
+			Sleep(50);
 			continue;
-		/* only when RISC OS's screen changed (or the hint is showing) */
+		}
+		/* A screen at rest (no change, and no key or move, for half a
+		   second) is looked at 30 times a second: looking means
+		   reading all of it. The first change brings back every frame. */
+		static uint64_t last_change, last_look;
+		uint64_t now = win_clock_ns(1);
 		bool hint = hint_until > 0;
+		if (!hint && !force_draw && now - last_change > 500000000ull && now - last_input > 500000000ull &&
+		    now - last_look < 30000000ull)
+			continue;
+		last_look = now;
+		/* only when RISC OS's screen changed (or the hint is showing) */
 		if (!screen_changed() && !hint)
 			continue;
+		last_change = now;
 		uint64_t t0 = win_clock_ns(1);
 		HDC dc = GetDC(h);
 		draw_part(h, dc, !hint && !classic_screen());

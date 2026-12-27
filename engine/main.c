@@ -275,8 +275,6 @@ static void load_elf(const char *path, struct loaded *l)
 	if (pread(fd, ph, phsize, eh.e_phoff) != (ssize_t)phsize)
 		rw_fatal("%s: can't read program headers", path);
 
-	if (eh.e_entry & 1)
-		rw_fatal("%s: the entry point is Thumb code, which Tarmac doesn't run yet", path);
 	l->entry = eh.e_entry;
 	l->phnum = eh.e_phnum;
 	l->phdr = 0;
@@ -536,8 +534,8 @@ int main(int argc, char **argv, char **envp)
 #endif
 	s.r[13] = build_stack(&l, argc - i, argv + i, envp);
 #endif
-	s.r[15] = l.entry;
-	s.cpsr = 0x10;
+	s.r[15] = l.entry & ~1u;	/* bit 0: it starts in Thumb code */
+	s.cpsr = 0x10 | (l.entry & 1u) << 5;
 	tarmac_set_user_state(t->cpu, &s);
 #ifdef __APPLE__
 	/* the window needs the main thread: the guest runs on another */

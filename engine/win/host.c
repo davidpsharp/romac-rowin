@@ -89,11 +89,30 @@ void host_thread_start(struct gthread *t)
 	ReleaseSRWLockExclusive(&wake_lock);
 }
 
+/* (its place in wake[], and its event: without this the 513th thread made had
+   none, and a signal couldn't end its waits) */
+void host_thread_end(struct gthread *t)
+{
+	AcquireSRWLockExclusive(&wake_lock);
+	for (int i = 0; i < NWAKE; i++)
+		if (wake[i].t == t) {
+			if (wake[i].ev)
+				CloseHandle(wake[i].ev);
+			wake[i].ev = NULL;
+			wake[i].t = NULL;
+		}
+	ReleaseSRWLockExclusive(&wake_lock);
+}
+
 void host_wake_thread(struct gthread *t)
 {
-	HANDLE h = win_thread_event(t);
-	if (h)
-		SetEvent(h);
+	AcquireSRWLockShared(&wake_lock);
+	for (int i = 0; i < NWAKE; i++)
+		if (wake[i].t == t && wake[i].ev) {
+			SetEvent(wake[i].ev);
+			break;
+		}
+	ReleaseSRWLockShared(&wake_lock);
 	host_futex_kick(t);
 }
 

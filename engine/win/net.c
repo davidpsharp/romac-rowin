@@ -40,6 +40,7 @@
 #include <pthread.h>
 #include <windows.h>
 #include "host.h"
+#include "sharefs.h"
 #include "win.h"
 #include "arm_unistd.h"
 #include <errno.h>
@@ -754,11 +755,36 @@ static int64_t icmp_send(struct wsock *k, const uint8_t *p, size_t n, const stru
 	return (int64_t)n;
 }
 
+/* ShareFS while another RoWin has its ports (sharefs.h) */
+static bool sharefs_drop(const struct sockaddr_storage *to)
+{
+	return sharefs_unplugged && to && to->ss_family == AF_INET &&
+	       sharefs_port(ntohs(((const struct sockaddr_in *)to)->sin_port));
+}
+
+static int64_t bind_guest(struct wsock *k, const struct sockaddr_storage *sa, int sl)
+{
+	if (!bind(k->s, (const struct sockaddr *)sa, sl))
+		return 0;
+	int e = WSAGetLastError();
+	if (e != WSAEADDRINUSE || k->type != SOCK_DGRAM || sa->ss_family != AF_INET ||
+	    !sharefs_port(ntohs(((const struct sockaddr_in *)sa)->sin_port)))
+		return -wsa_errno(e);
+	struct sockaddr_in lo = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	if (bind(k->s, (struct sockaddr *)&lo, sizeof lo))
+		return -wsa_errno(e);
+	if (!atomic_exchange(&sharefs_unplugged, true))
+		fprintf(stderr, "runway: ShareFS: another program (another RoWin?) has its ports, so this one sees no shared discs\n");
+	return 0;
+}
+
 static int64_t send_buf(struct gthread *t, struct wsock *k, const uint8_t *p, size_t n, uint32_t flags,
 			const struct sockaddr_storage *to, int tolen, bool nb)
 {
 	if (k->icmp)
 		return icmp_send(k, p, n, to);
+	if (sharefs_drop(to))
+		return (int64_t)n;
 	nb = nb || (flags & L_MSG_DONTWAIT);
 	int wf = (flags & L_MSG_OOB) ? MSG_OOB : 0;
 	size_t done = 0;
@@ -1057,7 +1083,7 @@ int64_t net_call(struct gthread *t, uint32_t nr, const uint32_t *a, void *sk, ui
 			return 0;
 		}
 		if (nr == ARM_NR_bind)
-			return bind(k->s, (struct sockaddr *)&sa, sl) ? fail() : 0;
+			return bind_guest(k, &sa, sl);
 		if (k->connecting)
 			return -EALREADY;
 		if (fam == L_AF_UNIX) {

@@ -36,7 +36,7 @@ if [ -n "$EVENTS" ]; then cp "$EVENTS" "$d/events"; else printf '25 shot boot\n2
 	[ -f "$l" ] && [ "$l" -nt "$d/events" ] && cp "$l" "$d/task-log"; done; done ) &
 copier=$!
 ROMAC_RESOURCES="$d/res" ROMAC_DATA="$d/data" ROMAC_BIN="$bin" RUNWAY_DISPLAY=builtin ROMAC_DISPLAY=builtin \
-RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" RUNWAY_PASTEBOARD=romac-here-test \
+RUNWAY_HIRES=0 RUNWAY_EVENTS="$d/events" RUNWAY_SHOTDIR="$d/shots" RUNWAY_PASTEBOARD=romac-here-test \
 	timeout 200 "$d/res/romac" >"$d/out" 2>&1 </dev/null || true
 kill $copier 2>/dev/null || true
 echo "$d"

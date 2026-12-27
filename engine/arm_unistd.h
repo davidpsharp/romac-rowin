@@ -426,6 +426,8 @@
 #define ARM_NR_get_tls (ARM_NR_BASE + 6)
 /* Runway's own, for its StrictHW module (stricthw.c): unused by Linux */
 #define ARM_NR_runway_stricthw (ARM_NR_BASE + 0x7f0)
+/* and for ShareNote (sharefs.c) */
+#define ARM_NR_runway_sharefs (ARM_NR_BASE + 0x7f1)
 #ifdef ARM_UNISTD_NAMES
 static const char *const arm_nr_names[] = {
 	[0] = "restart_syscall",

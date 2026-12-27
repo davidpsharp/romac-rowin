@@ -304,10 +304,15 @@ struct backing {
 	uint32_t code_ver;
 	int64_t home;
 	bool home_set, aliased;
+	/* files no longer used (files_collect) */
+	bool gone;		/* a free entry */
+	bool idle;		/* nothing used it at the last look */
+	struct oldwin { struct oldwin *next; void *at; uint64_t size; } *old;	/* smaller windows before this one */
 };
 #define NBACKINGS 4096
 static struct backing backings[NBACKINGS];	/* [0]: anonymous */
 static unsigned nbackings = 1;
+static unsigned files_new;		/* entries made since files_collect last looked */
 static uint16_t page_backing[NPAGES];
 static uint32_t page_fpage[NPAGES];
 static uint8_t *page_ptr[NPAGES];		/* indirect pages: where they are */
@@ -365,14 +370,27 @@ static unsigned backing_of(uint64_t dev, uint64_t ino, const char *name)
 	for (unsigned i = 1; i < nbackings; i++)
 		if (backings[i].dev == dev && backings[i].ino == ino)
 			return i;
-	if (nbackings == NBACKINGS)
+	unsigned n = 1;
+	while (n < nbackings && !backings[n].gone)
+		n++;
+	if (n == NBACKINGS) {
+		static bool said;
+		if (!said)
+			rw_log("more than %d files mapped at once: no room for %s", NBACKINGS - 1, name);
+		said = true;
 		return 0;
-	struct backing *b = &backings[nbackings];
+	}
+	files_new++;
+	struct backing *b = &backings[n];
+	/* (code_ver carries on from the entry's last file: code_id has it) */
+	*b = (struct backing){ .code_ver = b->code_ver + 1 };
 	b->dev = dev;
 	b->ino = ino;
 	b->size = UINT64_MAX;
 	snprintf(b->name, sizeof b->name, "%s", name);
-	return nbackings++;
+	if (n == nbackings)
+		nbackings++;
+	return n;
 }
 
 /* A descriptor for backing b's file, kept so windows can be made later. */
@@ -404,8 +422,13 @@ static uint8_t *window(unsigned b, uint64_t need)
 	if (w == MAP_FAILED)
 		return NULL;
 #endif
-	/* the old window stays mapped: Tarmac's tables may still point there,
-	   and both see the same file */
+	/* the old window stays mapped until the file goes: Tarmac's tables may
+	   still point there, and both see the same file */
+	struct oldwin *o = k->window && k->window != w ? malloc(sizeof *o) : NULL;
+	if (o) {
+		*o = (struct oldwin){ k->old, k->window, k->window_size };
+		k->old = o;
+	}
 	k->window = w;
 	k->window_size = size;
 	return w;
@@ -1701,10 +1724,171 @@ static void map_trace(char op, gaddr a, uint32_t len, uint32_t p, uint32_t flags
 		(unsigned long long)size, (unsigned long long)off);
 }
 
+/* ---- files no longer used ---- */
+
+/* Each file mapped is kept (keep_fd), for its window and its place here. RISC
+   OS on Linux makes several memory files for each program run (an FFmpeg: 13,
+   or 110 with MWC), and keeping them all kept their memory too, until there
+   was none left, or no more entries. So after every FILES_EACH new ones, those
+   nothing uses are let go: no page of the guest's from them and no descriptor
+   of the guest's open on them. (One it does have open, a task's paged out, is
+   mapped again soon, with its code still translated.) They go at the second
+   look running that finds them so, well after anything was still using a
+   pointer to their memory. */
+#ifndef FILES_EACH		/* (1 for a stress test) */
+#define FILES_EACH 16
+#endif
+
+/* this process's memory: entries whose files its pages come from */
+static void files_used(bool *used)
+{
+	for (uint32_t p = 0; p < NPAGES; p += 4) {
+		if (!rd64(page_backing + p))
+			continue;
+		for (uint32_t q = p; q < p + 4; q++)
+			used[page_backing[q]] = true;
+	}
+}
+
+/* and host pages still mapped from files that are going, where the guest has
+   nothing of theirs now: anonymous again */
+static void files_unmap(const bool *going)
+{
+#ifdef _WIN32
+	static uint8_t keep_going[1u << 16];	/* (under mem_lock) */
+	memset(keep_going, 0, sizeof keep_going);
+	for (unsigned b = 1; b < nbackings; b++)
+		if (going[b] && backings[b].fd_keep > 0 && backings[b].fd_keep < 1 << 16)
+			keep_going[backings[b].fd_keep] = 1;
+	for (uint32_t g = 0; wg_on && g < NWG;) {
+		if (!wg_desc[g] || !keep_going[wg_desc[g] >> 16]) {
+			g++;
+			continue;
+		}
+		uint32_t e = g + 1, s0, e0;
+		while (e < NWG && e % WG_PIECE && wg_desc[e] && keep_going[wg_desc[e] >> 16])
+			e++;
+		wg_set(g, e, 0, &s0, &e0);
+		for (uint32_t h = g * WG_PAGES; h < e * WG_PAGES; h++) {
+			hp_file[h] = 0;
+			settle(h);
+		}
+		refresh(s0 * WG_PAGES, e0 * WG_PAGES);
+		g = e;
+	}
+	for (uint32_t hp = 0; hp < NHPAGES; hp++)
+		if (hp_file[hp] && going[hp_file[hp] >> 20])
+			hp_file[hp] = 0;
+#else
+	for (uint32_t hp = 0; hp < NHPAGES;) {
+		if (!hp_file[hp] || !going[hp_file[hp] >> 20]) {
+			hp++;
+			continue;
+		}
+		uint32_t e = hp + 1;
+		while (e < NHPAGES && hp_file[e] && going[hp_file[e] >> 20])
+			e++;
+		bmap(hp, e - hp, -1, 0);
+		memset(hp_file + hp, 0, (e - hp) * sizeof *hp_file);
+		set_entries(hp * PER_HPAGE, (e - hp) * PER_HPAGE);
+		refresh(hp, e);
+		hp = e;
+	}
+#endif
+}
+
+static void files_collect(void)
+{
+	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+	static bool used[NBACKINGS], going[NBACKINGS];
+	static unsigned total;
+	pthread_mutex_lock(&one);
+	pthread_mutex_lock(&mem_lock);
+	if (files_new < FILES_EACH) {
+		pthread_mutex_unlock(&mem_lock);
+		pthread_mutex_unlock(&one);
+		return;
+	}
+	files_new = 0;
+	memset(used, 0, sizeof used);
+	memset(going, 0, sizeof going);
+	files_used(used);
+#ifdef _WIN32
+	for (unsigned b = 1; b < nbackings; b++)
+		if (backings[b].fd_keep > 0 && !win_fd_keep_only(backings[b].fd_keep))
+			used[b] = true;
+#else
+	/* the guest's descriptors (Runway's own are from 512 up; one of the
+	   guest's there would only cost its file a new entry) */
+	for (int fd = 0; fd < 512; fd++) {
+		uint64_t dev, ino, size;
+		if (!file_ident(fd, &dev, &ino, &size))
+			continue;
+		for (unsigned b = 1; b < nbackings; b++)
+			if (backings[b].dev == dev && backings[b].ino == ino)
+				used[b] = true;
+	}
+#endif
+	unsigned n = 0;
+	for (unsigned b = 1; b < nbackings; b++) {
+		struct backing *k = &backings[b];
+		if (k->gone)
+			continue;
+		going[b] = !used[b] && k->idle;
+		k->idle = !used[b];
+		n += going[b];
+		if (going[b])	/* (not found again: a descriptor on its way in a message) */
+			k->dev = k->ino = UINT64_MAX;
+	}
+	if (n)
+		files_unmap(going);
+	pthread_mutex_unlock(&mem_lock);
+	/* Tarmac's code from their windows, whose addresses another file's may
+	   have next. (Nothing finds these entries now.) */
+	for (unsigned b = 1; n && b < nbackings; b++) {
+		struct backing *k = &backings[b];
+		if (!going[b])
+			continue;
+		if (k->window)
+			threads_invalidate_host(k->window, (uint32_t)(k->size < k->window_size ? k->size : k->window_size));
+#ifdef _WIN32
+		if (k->fd_keep > 0)
+			win_fd_unkeep(k->fd_keep);
+#else
+		if (k->window)
+			munmap(k->window, k->window_size);
+		for (struct oldwin *o = k->old; o; o = o->next)
+			munmap(o->at, o->size);
+		if (k->fd_keep > 0)
+			close(k->fd_keep);
+#endif
+	}
+	pthread_mutex_lock(&mem_lock);
+	unsigned left = 0;
+	for (unsigned b = 1; b < nbackings; b++) {
+		struct backing *k = &backings[b];
+		if (going[b]) {
+			for (struct oldwin *o = k->old, *next; o; o = next) {
+				next = o->next;
+				free(o);
+			}
+			*k = (struct backing){ .code_ver = k->code_ver, .gone = true, .dev = UINT64_MAX, .ino = UINT64_MAX };
+		}
+		left += !k->gone;
+	}
+	pthread_mutex_unlock(&mem_lock);
+	if (n && total / 1000 != (total + n) / 1000)
+		rw_log("%u files no longer used let go so far, %u held", total + n, left);
+	total += n;
+	pthread_mutex_unlock(&one);
+}
+
 int64_t mem_mmap(gaddr addr, uint32_t len, uint32_t p, uint32_t flags, int fd, uint64_t offset)
 {
 	if (len == 0)
 		return -EINVAL;
+	if (!(flags & A_MAP_ANONYMOUS) && __atomic_load_n(&files_new, __ATOMIC_RELAXED) >= FILES_EACH)
+		files_collect();
 	uint64_t len64 = ((uint64_t)len + GPAGE - 1) & ~(uint64_t)(GPAGE - 1);
 	uint32_t n = (uint32_t)(len64 >> GPAGE_SHIFT);
 	uint32_t type = flags & A_MAP_TYPE;

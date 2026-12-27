@@ -86,7 +86,7 @@ static bool write_whole(const wchar_t *p, const void *d, size_t n)
    RISC OS on Windows) */
 static bool integ_signal(const char *name)
 {
-	static const char *const s[] = { "drop", "refresh", "dragstart", "dragout", "clip-mac-new" };
+	static const char *const s[] = { "drop", "refresh", "dragstart", "dragout", "clip-mac-new", "mode" };
 	for (size_t i = 0; i < sizeof s / sizeof *s; i++)
 		if (!strcmp(name, s[i]))
 			return true;
@@ -178,23 +178,69 @@ static uint8_t *read_file(const wchar_t *p, size_t *len)
    "ready" only when it's set (or every 5 s). Written only where the next
    word is the task's "FLWR", so an address left from before a restart is
    never written. The word is data, never code: Tarmac needs no word of it. */
-static void integ_flag(void)
+static double now_s(void) { return (double)win_clock_ns(1) / 1e9; }
+
+/* where the task's words are (flag-at); 0 if it hasn't started */
+static gaddr integ_words(void)
 {
 	wchar_t f[MAX_PATH];
 	size_t len = 0;
 	uint8_t *d = integ_find("flag-at", f, MAX_PATH) ? read_file(f, &len) : NULL;
 	if (!d)
-		return;
+		return 0;
 	char s[16] = { 0 };
 	memcpy(s, d, len < 15 ? len : 15);
 	free(d);
 	gaddr a = (gaddr)strtoul(s, NULL, 16);
-	uint32_t magic = 0, one = 1;
+	uint32_t magic = 0;
 	if (!a || (a & 3) || !mem_ok(a, 8, true))
-		return;
+		return 0;
 	mem_copy_in(&magic, a + 4, 4);
-	if (magic == 0x52574C46u)
+	return magic == 0x52574C46u ? a : 0;
+}
+
+static void integ_flag(void)
+{
+	gaddr a = integ_words();
+	uint32_t one = 1;
+	if (a)
 		mem_copy_out(a, &one, 4);
+}
+
+/* The desktop's X eigen factor, as the task has it in the words after its
+   flag (the mode change on the socket doesn't give it), with the size of the
+   mode it's for; -1 until the task has started. As RoMac's ro_eigen. */
+int integ_eigen(int *w, int *h)
+{
+	static gaddr at;
+	static double looked;
+	uint32_t v[4];
+	*w = *h = 0;
+	if (!on)
+		return -1;
+	if (at && (!mem_ok(at, 16, false) || (mem_copy_in(v, at, 16), v[1] != 0x52574C46u)))
+		at = 0;
+	if (!at) {
+		if (now_s() - looked < 0.5)
+			return -1;
+		looked = now_s();
+		at = integ_words();
+		if (!at || !mem_ok(at, 16, false)) {
+			at = 0;
+			return -1;
+		}
+		mem_copy_in(v, at, 16);
+	}
+	if (v[2] >> 16 != 0x4549u)
+		return -1;
+	*w = (int)(v[3] & 0xFFFF), *h = (int)(v[3] >> 16);
+	return (int)(v[2] & 0xFF);
+}
+
+/* a mode with eigen factors for the task to change to: "W H X Y" */
+void integ_write_mode(const char *m, size_t n)
+{
+	integ_write("mode", m, n);
 }
 
 /* a folder and everything in it */
@@ -1064,7 +1110,6 @@ static uint8_t *down_px;
 static size_t down_cap;
 static int down_w, down_h, down_x, down_y;
 
-static double now_s(void) { return (double)win_clock_ns(1) / 1e9; }
 static void dragout_poll(double now);
 static void dragout_start(void);
 

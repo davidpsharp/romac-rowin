@@ -18,3 +18,4 @@ build-risc3d/
 
 # the clean-room hook: kept on disk for the development sessions, not published
 .claude/
+tests/files/manyfiles

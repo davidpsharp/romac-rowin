@@ -45,6 +45,8 @@
 #include <windows.h>
 #include "host.h"
 #include "win.h"
+#include "../discs.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,8 +68,13 @@ struct vol {
 	char name[32];		/* RISC OS's name for it */
 	wchar_t letter;		/* its drive letter, or 0 for a server */
 	wchar_t server[SRVLEN];	/* a server's name */
-	bool shown;		/* on the icon bar (else hidden by a setting: its
-				   paths still work, for Filer windows still open) */
+	bool shown;		/* on the icon bar (else hidden: its paths still
+				   work, for Filer windows still open) */
+	bool off;		/* left off by a setting (Show Local Drives, ...) */
+	bool hidden;		/* hidden by the user (discs.h) */
+	char key[200];		/* what it's remembered by */
+	char kind[12];		/* hard, removable, cd, network */
+	char label[80];		/* Windows's name for it ("Data (D:)", \\SERVER) */
 };
 static struct vol vols[MAXALL];
 static int nvols;
@@ -258,6 +265,192 @@ static void write_list(void)
 	WriteFile(f, text, (DWORD)strlen(text), &put, NULL);
 	CloseHandle(f);
 	MoveFileExW(tmp, p, MOVEFILE_REPLACE_EXISTING);
+	/* every disc, with its state (discs.h); one left off by a setting is
+	   "hidden" too */
+	static char all[MAXALL * 340];
+	all[0] = 0;
+	for (int i = 0; i < nvols; i++) {
+		char one[340];
+		snprintf(one, sizeof one, "%s\t%s\t%s\t%s\n", vols[i].name, vols[i].shown ? "shown" : "hidden", vols[i].kind,
+			 vols[i].label);
+		strcat(all, one);
+	}
+	_snwprintf(p, MAX_PATH, L"%ls\\mediactl\\all", base);
+	_snwprintf(tmp, MAX_PATH, L"%ls\\mediactl\\.all", base);
+	f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE)
+		return;
+	WriteFile(f, all, (DWORD)strlen(all), &put, NULL);
+	CloseHandle(f);
+	MoveFileExW(tmp, p, MOVEFILE_REPLACE_EXISTING);
+}
+
+/* ---- discs the user has hidden (discs.h) ----
+
+   Kept in RoWin's settings (HKCU\Software\RoWin: HiddenDrives, the keys of
+   the discs hidden; KnownDrives, those seen, for Hide New Drives;
+   HideNewDrives); RUNWAY_SETTINGS_KEY names another key under Software, for
+   tests */
+#define MAXHID 64
+static char hid[MAXHID][200];
+static int nhid;
+static char known[MAXHID][200];
+static int nknown;
+static volatile bool hide_new;
+static SRWLOCK hid_lock = SRWLOCK_INIT;
+
+static HKEY settings(void)
+{
+	wchar_t path[200] = L"Software\\RoWin";
+	const char *e = rw_getenv("RUNWAY_SETTINGS_KEY");
+	if (e && *e)
+		_snwprintf(path, 200, L"Software\\%hs", e);
+	HKEY k;
+	return RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &k, NULL) ? NULL : k;
+}
+
+static void keys_read(const wchar_t *name, char (*list)[200], int *n)
+{
+	*n = 0;
+	HKEY k = settings();
+	if (!k)
+		return;
+	static wchar_t buf[MAXHID * 201 + 2];
+	DWORD sz = sizeof buf - 2 * sizeof buf[0], type;
+	if (!RegQueryValueExW(k, name, NULL, &type, (BYTE *)buf, &sz) && type == REG_MULTI_SZ) {
+		buf[sz / sizeof buf[0]] = 0;
+		buf[sz / sizeof buf[0] + 1] = 0;
+		for (wchar_t *q = buf; *q && *n < MAXHID; q += wcslen(q) + 1)
+			if (WideCharToMultiByte(CP_UTF8, 0, q, -1, list[*n], 200, NULL, NULL))
+				(*n)++;
+	}
+	RegCloseKey(k);
+}
+
+static void keys_write(const wchar_t *name, char (*list)[200], int n)
+{
+	HKEY k = settings();
+	if (!k)
+		return;
+	static wchar_t buf[MAXHID * 201 + 2];
+	size_t o = 0;
+	for (int i = 0; i < n; i++) {
+		int w = MultiByteToWideChar(CP_UTF8, 0, list[i], -1, buf + o, 201);
+		if (w > 0)
+			o += (size_t)w;
+	}
+	buf[o++] = 0;
+	RegSetValueExW(k, name, 0, REG_MULTI_SZ, (const BYTE *)buf, (DWORD)(o * sizeof buf[0]));
+	RegCloseKey(k);
+}
+
+static int key_at(char (*list)[200], int n, const char *key)
+{
+	for (int i = 0; i < n; i++)
+		if (!strcmp(list[i], key))
+			return i;
+	return -1;
+}
+
+/* key added to (or taken from) a list kept in the settings; the oldest
+   goes when it's full (hid_lock held) */
+static void key_set(const wchar_t *name, char (*list)[200], int *n, const char *key, bool in)
+{
+	int i = key_at(list, *n, key);
+	if (in == (i >= 0))
+		return;
+	if (in) {
+		if (*n == MAXHID) {
+			memmove(list[0], list[1], (MAXHID - 1) * sizeof list[0]);
+			(*n)--;
+		}
+		snprintf(list[(*n)++], sizeof list[0], "%s", key);
+	} else {
+		memmove(list[i], list[i + 1], (size_t)(*n - i - 1) * sizeof list[0]);
+		(*n)--;
+	}
+	keys_write(name, list, *n);
+}
+
+/* whether the disc remembered as key is hidden: hidden by the user before,
+   or new while Hide New Drives is on */
+static bool key_hidden(const char *key)
+{
+	AcquireSRWLockExclusive(&hid_lock);
+	bool h = key_at(hid, nhid, key) >= 0;
+	if (!h && key_at(known, nknown, key) < 0) {
+		key_set(L"KnownDrives", known, &nknown, key, true);
+		if (hide_new) {
+			key_set(L"HiddenDrives", hid, &nhid, key, true);
+			h = true;
+		}
+	}
+	ReleaseSRWLockExclusive(&hid_lock);
+	return h;
+}
+
+void media_hide(const char *name, bool hide)
+{
+	char key[200] = "";
+	AcquireSRWLockShared(&lock);
+	for (int i = 0; i < nvols; i++)
+		if (!_stricmp(vols[i].name, name))
+			snprintf(key, sizeof key, "%s", vols[i].key);
+	ReleaseSRWLockShared(&lock);
+	if (!key[0])
+		return;
+	AcquireSRWLockExclusive(&hid_lock);
+	key_set(L"HiddenDrives", hid, &nhid, key, hide);
+	ReleaseSRWLockExclusive(&hid_lock);
+	rw_log("media: %s (%s) %s", name, key, hide ? "hidden" : "shown");
+	/* (the watching thread's next look, within a second, takes it off the
+	   icon bar or puts it back) */
+}
+
+bool media_hide_new(int set)
+{
+	if (set >= 0 && (set != 0) != hide_new) {
+		hide_new = set != 0;
+		HKEY k = settings();
+		if (k) {
+			DWORD v = hide_new;
+			RegSetValueExW(k, L"HideNewDrives", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+			RegCloseKey(k);
+		}
+	}
+	return hide_new;
+}
+
+int media_discs(struct media_disc *d, int max)
+{
+	int n = 0;
+	AcquireSRWLockShared(&lock);
+	for (int i = 0; i < nvols && n < max; i++) {
+		memset(&d[n], 0, sizeof d[n]);
+		snprintf(d[n].name, sizeof d[n].name, "%s", vols[i].name);
+		snprintf(d[n].label, sizeof d[n].label, "%s", vols[i].label);
+		snprintf(d[n].kind, sizeof d[n].kind, "%s", vols[i].kind);
+		d[n].hidden = vols[i].hidden;
+		d[n].off = vols[i].off;
+		n++;
+	}
+	ReleaseSRWLockShared(&lock);
+	return n;
+}
+
+/* the drives Windows's Explorer hides (its NoDrives policy, for the user or
+   the PC: bit 0 A:): left off the icon bar too */
+static uint32_t explorer_hides(void)
+{
+	uint32_t m = 0;
+	HKEY roots[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+	for (int i = 0; i < 2; i++) {
+		DWORD v = 0, sz = sizeof v;
+		if (!RegGetValueW(roots[i], L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoDrives",
+				  RRF_RT_REG_DWORD | RRF_RT_REG_BINARY, NULL, &v, &sz))
+			m |= v;
+	}
+	return m & 0x3ffffff;
 }
 
 /* ---- network servers ---- */
@@ -658,6 +851,23 @@ static void scan(void)
 	struct vol now[MAXALL];
 	int n = 0, shown = 0;
 	DWORD mask = GetLogicalDrives();
+	/* Explorer's hidden drives, looked at every 10 s */
+	static uint32_t nodrives;
+	static ULONGLONG nodrives_at;
+	if (!nodrives_at || GetTickCount64() - nodrives_at > 10000) {
+		uint32_t m = explorer_hides();
+		if (m != nodrives || !nodrives_at) {
+			char l[80] = "";
+			for (int d = 0; d < 26; d++)
+				if (m & (1u << d))
+					snprintf(l + strlen(l), sizeof l - strlen(l), "%c: ", 'A' + d);
+			if (m)
+				rw_log("media: Explorer hides %sso the icon bar does too", l);
+		}
+		nodrives = m;
+		nodrives_at = GetTickCount64();
+	}
+	mask &= ~nodrives;
 	UINT old = SetErrorMode(SEM_FAILCRITICALERRORS);	/* no "insert a disc" boxes */
 	for (int d = 0; d < 26 && n < MAXALL; d++) {
 		if (!(mask & (1u << d)) || (hidden & (1u << d)))
@@ -685,7 +895,25 @@ static void scan(void)
 			}
 		v->letter = root[0];
 		v->server[0] = 0;
-		v->shown = (show_local || (type != DRIVE_FIXED && type != DRIVE_RAMDISK)) && shown < MAXV;
+		snprintf(v->kind, sizeof v->kind, "%s", type == DRIVE_REMOVABLE ? "removable" : type == DRIVE_CDROM ? "cd" : "hard");
+		char lb[60];
+		if (!WideCharToMultiByte(CP_UTF8, 0, label[0] ? label : L"Local Disk", -1, lb, sizeof lb, NULL, NULL))
+			snprintf(lb, sizeof lb, "Drive");
+		snprintf(v->label, sizeof v->label, "%s (%c:)", lb, 'A' + d);
+		/* remembered by its volume's GUID (\\?\Volume{...}\), else its label */
+		wchar_t guid[64];
+		if (GetVolumeNameForVolumeMountPointW(root, guid, 64) && wcsstr(guid, L"{"))
+			snprintf(v->key, sizeof v->key, "vol:%ls", wcsstr(guid, L"{"));
+		else
+			snprintf(v->key, sizeof v->key, "name:%s", lb);
+		{
+			char *b = strchr(v->key, '}');
+			if (b)
+				b[1] = 0;
+		}
+		v->off = !show_local && (type == DRIVE_FIXED || type == DRIVE_RAMDISK);
+		v->hidden = key_hidden(v->key);
+		v->shown = !v->off && !v->hidden && shown < MAXV;
 		shown += v->shown;
 		n++;
 	}
@@ -710,7 +938,14 @@ static void scan(void)
 			wcscpy(v->server, list[k]);
 			if (!refresh_shares(v))
 				continue;	/* (none of its shares opens, or not known yet) */
-			v->shown = show_net && shown < MAXV;
+			snprintf(v->kind, sizeof v->kind, "network");
+			snprintf(v->label, sizeof v->label, "\\\\%ls", list[k]);
+			snprintf(v->key, sizeof v->key, "srv:%ls", list[k]);
+			for (char *c = v->key; *c; c++)
+				*c = (char)tolower((unsigned char)*c);
+			v->off = !show_net;
+			v->hidden = key_hidden(v->key);
+			v->shown = !v->off && !v->hidden && shown < MAXV;
 			shown += v->shown;
 			n++;
 		}
@@ -718,7 +953,8 @@ static void scan(void)
 	bool same = n == nvols;
 	for (int i = 0; same && i < n; i++)
 		same = now[i].letter == vols[i].letter && !strcmp(now[i].name, vols[i].name) &&
-		       !wcscmp(now[i].server, vols[i].server) && now[i].shown == vols[i].shown;
+		       !wcscmp(now[i].server, vols[i].server) && now[i].shown == vols[i].shown &&
+		       now[i].hidden == vols[i].hidden && now[i].off == vols[i].off;
 	/* (the first look writes the list even when there's nothing: one
 	   left from the last run would stay) */
 	static bool listed;
@@ -740,10 +976,10 @@ static void scan(void)
 		char one[130];
 		if (vols[i].server[0])
 			snprintf(one, sizeof one, "%s%s=\\\\%ls%s", i ? ", " : "", vols[i].name, vols[i].server,
-				 vols[i].shown ? "" : " (hidden)");
+				 vols[i].shown ? "" : vols[i].hidden ? " (hidden by you)" : " (hidden)");
 		else
 			snprintf(one, sizeof one, "%s%s=%c:%s", i ? ", " : "", vols[i].name, (char)vols[i].letter,
-				 vols[i].shown ? "" : " (hidden)");
+				 vols[i].shown ? "" : vols[i].hidden ? " (hidden by you)" : " (hidden)");
 		strcat(names, one);
 	}
 	rw_log("media: %s", n ? names : "no drives");
@@ -765,6 +1001,30 @@ static void eject_drive(wchar_t letter)
 		CloseHandle(pi.hThread);
 		CloseHandle(pi.hProcess);
 	}
+}
+
+/* RISC OS hiding a disc or showing it again: hide-NAME, show-NAME (discs.h) */
+static void hides(void)
+{
+	wchar_t pat[MAX_PATH];
+	_snwprintf(pat, MAX_PATH, L"%ls\\mediactl\\*", base);
+	WIN32_FIND_DATAW fd;
+	HANDLE h = FindFirstFileW(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+	do {
+		bool hide = !_wcsnicmp(fd.cFileName, L"hide-", 5), show = !_wcsnicmp(fd.cFileName, L"show-", 5);
+		if (!hide && !show)
+			continue;
+		char nm[64];
+		WideCharToMultiByte(CP_UTF8, 0, fd.cFileName + 5, -1, nm, sizeof nm, NULL, NULL);
+		nm[strcspn(nm, ",")] = 0;	/* (a RISC OS file type) */
+		wchar_t p[MAX_PATH];
+		_snwprintf(p, MAX_PATH, L"%ls\\mediactl\\%ls", base, fd.cFileName);
+		DeleteFileW(p);
+		media_hide(nm, hide);
+	} while (FindNextFileW(h, &fd));
+	FindClose(h);
 }
 
 static void ejects(void)
@@ -817,6 +1077,7 @@ static void *watch(void *arg)
 	CoInitializeEx(NULL, COINIT_MULTITHREADED);	/* (the network locations' shortcuts) */
 	for (;;) {
 		ejects();
+		hides();
 		scan();
 		Sleep(1000);
 	}
@@ -854,6 +1115,19 @@ void media_win_init(const char *root)
 		show_local = atoi(e) != 0;
 	if ((e = rw_getenv("RUNWAY_NETWORK_SHARES")))
 		show_net = atoi(e) != 0;
+	/* the discs hidden (discs.h) */
+	keys_read(L"HiddenDrives", hid, &nhid);
+	keys_read(L"KnownDrives", known, &nknown);
+	{
+		HKEY k = settings();
+		DWORD v = 0, sz = sizeof v;
+		if (k && !RegQueryValueExW(k, L"HideNewDrives", NULL, NULL, (BYTE *)&v, &sz))
+			hide_new = v != 0;
+		if (k)
+			RegCloseKey(k);
+	}
+	if (nhid)
+		rw_log("media: %d disc%s hidden", nhid, nhid == 1 ? "" : "s");
 	_snwprintf(base, MAX_PATH, L"%ls\\riscos", r);
 	CreateDirectoryW(base, NULL);
 	_snwprintf(p, MAX_PATH, L"%ls\\mediactl", base);

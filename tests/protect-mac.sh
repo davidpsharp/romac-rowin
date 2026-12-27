@@ -121,7 +121,7 @@ DEF FNlist(p$) : LOCAL b%, n%, c%, s$ : DIM b% 1024 : c% = 0
 B
 printf '35 quit\n' > "$d/events"
 HOME="$d/home" ROMAC_RESOURCES="$d/data" ROMAC_DATA="$d/data" ROMAC_BIN="${BIN:-$PWD/build-mac/runway}" \
-RUNWAY_DISPLAY=builtin RUNWAY_EVENTS="$d/events" RUNWAY_PROTECT=on \
+RUNWAY_DISPLAY=builtin RUNWAY_HIRES=0 RUNWAY_EVENTS="$d/events" RUNWAY_PROTECT=on \
 	timeout 90 apps/romac/romac > "$d/out" 2> "$d/err" < /dev/null
 out="$d/data/hd4/protect-out"
 want='type IXFS:$: 2

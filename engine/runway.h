@@ -182,6 +182,7 @@ struct sigframe_extra {
 	uint32_t trap_no, error_code, fault_address;
 };
 
+enum { INVAL_MAX = 256 };	/* code invalidations waiting for a thread: as many, and all its code goes instead */
 struct gthread {
 	int out_why;
 	uint32_t out_nr;	/* (thread.c, RUNWAY_SVC_COUNTS: why the last run ended) */
@@ -205,8 +206,8 @@ struct gthread {
 
 	/* code invalidations other threads have asked for (mem.c) */
 	pthread_mutex_t inval_lock;
-	struct inval { void *host; size_t len; } *inval;
-	size_t inval_count, inval_cap;
+	struct inval { void *host; size_t len; } inval[INVAL_MAX];
+	size_t inval_count;
 
 	/* the host's way to wake it (host_*.c) */
 	int wake_fd[2];			/* macOS: a pipe its blocking calls watch */
@@ -222,6 +223,7 @@ tarmac *cpu_create(void);
 void run_lock(struct gthread *t);
 void run_unlock(void);
 struct gthread *thread_new(void);
+void code_stats_end(void);
 void thread_run(struct gthread *t) __attribute__((noreturn));
 void threads_invalidate_code(gaddr addr, uint32_t len);
 extern uint64_t code_inval_pages, code_kept_pages;	/* pages a file mapping invalidated or kept (mem_packed.c) */

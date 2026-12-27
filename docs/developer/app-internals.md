@@ -16,6 +16,8 @@ report and old modes' pixel shapes), and each app's window code (`apps/romac/mac
 | Show Hidden Files | `ShowHiddenMacFiles` | `ShowHiddenFiles` | `RUNWAY_HIDDEN_FILES=1` |
 | Show Network Shares | `ShowNetworkShares` | `ShowNetworkShares` | |
 | Show Local Drives | | `ShowLocalDrives` | |
+| Drives on the Icon Bar (those hidden) | `HiddenDrives` | `HiddenDrives` | |
+| Hide New Drives | `HideNewDrives` (with `KnownDrives`) | `HideNewDrives` (with `KnownDrives`) | |
 | Auto-Hide the Menu Bar | | `HideMenuBar` | |
 | Screen Scale | | `ScreenScale` (0 as Windows, 1, 2) | |
 | RiSH Shell | | `RiSHShell` | |
@@ -26,6 +28,13 @@ report and old modes' pixel shapes), and each app's window code (`apps/romac/mac
 | Extended Logging (next start) | `ExtendedLoggingNextStart` | `ExtendedLoggingNextStart` | `RUNWAY_EXTENDED_LOG=1` |
 | Classic screen updates | `ClassicScreenUpdates` | `ClassicScreenUpdates` | `RUNWAY_CLASSIC_SCREEN=1` |
 | The whole host disc as `IXFS:$` (developers) | `ProtectFiles` = NO | | `RUNWAY_PROTECT=off` |
+
+- **Drives on the Icon Bar** (`engine/discs.h`): `HiddenDrives` and `KnownDrives` are lists of the
+  discs' keys (macOS: `uuid:` the volume UUID, `net://server/share`, else `name:`; Windows:
+  `vol:{GUID}`, `srv:server`, else `name:`), REG_MULTI_SZ on Windows. For a test copy, kept
+  apart from your own: `RUNWAY_SETTINGS_DOMAIN` (RoMac, a defaults domain) or
+  `RUNWAY_SETTINGS_KEY` (RoWin, a key under `HKCU\Software`). Those two cover only these
+  disc settings.
 
 - **Strict Hardware Mode** (`engine/stricthw.c`): the launcher reads it at each start and
   exports `RUNWAY_STRICT_HARDWARE`; the engine reads it once, so a change offers to restart

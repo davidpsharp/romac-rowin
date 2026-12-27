@@ -719,6 +719,16 @@ bool root_grant(const char *m0, char *out, size_t n)
 		char d[MAXPATHLEN];
 		snprintf(d, sizeof d, "%s/drops/%d", riscos_dir, k);
 		mkdir(d, 0755);
+		/* its name in the folder too, an empty stand-in (root_map
+		   gives the real one): IXFS finds "Song" by looking through
+		   the folder for "Song,af1" */
+		size_t l = strlen(d);
+		snprintf(d + l, sizeof d - l, "/%s", nm);
+		struct stat st;
+		if (!stat(m, &st) && S_ISDIR(st.st_mode))
+			mkdir(d, 0755);
+		else
+			close(open(d, O_CREAT | O_WRONLY, 0644));
 	}
 	pthread_mutex_unlock(&grant_lock);
 	if (k < 0)

@@ -1,7 +1,7 @@
-Tarmac 0.3.1
-describe v0.3.0-302-g366c92b
-branch win-arm64
-commit 366c92b93c9e629182ac55836f8acb151a829414
+Tarmac 0.3.2
+describe v0.3.2-0-g66d17ff
+branch release-0.3.2
+commit 66d17ff0819c8505d3b5271956072a9efe0bd8c1
 source https://davidsharp.com/tarmac
 processors a72
-built 2026-12-24 09:20 UTC on windows arm64 (cross-built with llvm-mingw 20261202)
+built 2026-12-27 14:23 UTC on windows arm64 (cross-built with llvm-mingw 20261202)
