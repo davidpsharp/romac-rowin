@@ -167,6 +167,25 @@ static void arm(struct gtimer *tm)
 
 static bool async_take_full(int fd);
 
+/* fcntl(2)'s signal for an O_ASYNC descriptor: SIGIO, or F_SETSIG's with what happened */
+static void async_signal(int fd, bool in, bool out, bool hup)
+{
+	int sig = (int)async_getsig(fd);
+	struct siginfo32 info;
+	if (sig) {
+		int code = in ? 1 : out ? 2 : hup ? 6 : 4;
+		uint32_t band = 0;
+		if (in) band |= 0x001 | 0x040;			/* POLLIN | POLLRDNORM */
+		if (out) band |= 0x004 | 0x100 | 0x200;		/* POLLOUT | POLLWRNORM | POLLWRBAND */
+		if (hup) band |= 0x010;				/* POLLHUP */
+		sig_init_info(&info, sig, code);
+		info.f[0] = band;
+		info.f[1] = (uint32_t)fd;
+	} else
+		sig_init_info(&info, 29 /* SIGIO */, 0x80 /* SI_KERNEL */);
+	sig_send_process(&info, NULL);
+}
+
 static void deliver_event(const struct kevent *k)
 {
 	uint64_t data = (uint64_t)(uintptr_t)k->udata;
@@ -208,22 +227,7 @@ static void deliver_event(const struct kevent *k)
 		if (opt.strace)
 			rw_log("fd %d ready (filter %d, %ld bytes): signal %d", fd, k->filter, (long)k->data,
 			       (int)async_getsig(fd));
-		int sig = (int)async_getsig(fd);
-		struct siginfo32 info;
-		if (sig) {
-			bool in = k->filter == EVFILT_READ, out = k->filter == EVFILT_WRITE;
-			bool hup = (k->flags & EV_EOF) != 0;
-			int code = in ? 1 : out ? 2 : hup ? 6 : 4;
-			uint32_t band = 0;
-			if (in) band |= 0x001 | 0x040;			/* POLLIN | POLLRDNORM */
-			if (out) band |= 0x004 | 0x100 | 0x200;		/* POLLOUT | POLLWRNORM | POLLWRBAND */
-			if (hup) band |= 0x010;				/* POLLHUP */
-			sig_init_info(&info, sig, code);
-			info.f[0] = band;
-			info.f[1] = (uint32_t)fd;
-		} else
-			sig_init_info(&info, 29 /* SIGIO */, 0x80 /* SI_KERNEL */);
-		sig_send_process(&info, NULL);
+		async_signal(fd, k->filter == EVFILT_READ, k->filter == EVFILT_WRITE, (k->flags & EV_EOF) != 0);
 	}
 }
 
@@ -428,13 +432,21 @@ static bool async_take_full(int fd)
 	return fd >= 0 && fd < NFDS && __atomic_exchange_n(&afd[fd].full, false, __ATOMIC_ACQ_REL);
 }
 
-/* A write to fd returned EAGAIN. Linux signals an O_ASYNC socket or pipe
-   that it can be written to only after that; kqueue reports every change
-   in the room left, which would signal the guest after each write. */
+/* A write to fd returned EAGAIN, or a connect EINPROGRESS. Linux signals an
+   O_ASYNC socket or pipe that it can be written to only after that; kqueue
+   reports every change in the room left, which would signal the guest after
+   each write. The room, or the connection (one to this computer is often up
+   by now), can have come between the call and here: its event found nothing
+   asked for and was dropped, and being edge-triggered won't come again. So
+   look, and if it has come, signal now. */
 void async_note_full(int fd)
 {
-	if (fd >= 0 && fd < NFDS && afd[fd].on)
-		__atomic_store_n(&afd[fd].full, true, __ATOMIC_RELEASE);
+	if (fd < 0 || fd >= NFDS || !afd[fd].on)
+		return;
+	__atomic_store_n(&afd[fd].full, true, __ATOMIC_SEQ_CST);
+	struct pollfd p = { .fd = fd, .events = POLLOUT };
+	if (poll(&p, 1, 0) > 0 && !(p.revents & POLLNVAL) && async_take_full(fd))
+		async_signal(fd, false, true, (p.revents & (POLLHUP | POLLERR)) != 0);
 }
 
 int64_t async_set(int fd, bool on)

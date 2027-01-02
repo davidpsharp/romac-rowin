@@ -267,7 +267,7 @@ static HANDLE start(const char *mode, const char *path)
 /* ---- "rol-3d-stats": the GPU's figures, for Linux3D 0.07 on ---- */
 
 static SRWLOCK stats_lock = SRWLOCK_INIT;
-static char stats_text[1024];		/* the latest answer, "" before the first sample */
+static char stats_text[3072];		/* the latest answer, "" before the first sample */
 
 static uint64_t now_ns(void)
 {
@@ -374,12 +374,41 @@ static PDH_RAW_COUNTER_ITEM_W *items(PDH_HCOUNTER c, DWORD *n)
 }
 
 /* the processes in our job: the players */
-static bool ours(DWORD pid, const DWORD *pids, unsigned np)
+static struct { DWORD pid; uint64_t busy; } pr[32];
+
+/* our players' processes (pids, np of them) each have a place in pr;
+   pid's, or -1 if it isn't one of ours */
+static int pr_of(DWORD pid, const DWORD *pids, unsigned np)
 {
-	for (unsigned i = 0; i < np; i++)
-		if (pids[i] == pid)
-			return true;
-	return false;
+	unsigned i = 0;
+	while (i < np && pids[i] != pid)
+		i++;
+	if (i == np)
+		return -1;
+	int f = -1;
+	for (int k = 0; k < 32; k++) {
+		if (pr[k].pid == pid)
+			return k;
+		if (!pr[k].pid && f < 0)
+			f = k;
+	}
+	if (f >= 0) {
+		pr[f].pid = pid;
+		pr[f].busy = 0;
+	}
+	return f;
+}
+
+/* the places of those that have ended, free again */
+static void pr_sweep(const DWORD *pids, unsigned np)
+{
+	for (int k = 0; k < 32; k++) {
+		unsigned i = 0;
+		while (i < np && pids[i] != pr[k].pid)
+			i++;
+		if (i == np)
+			pr[k].pid = 0;
+	}
 }
 
 /* each engine instance's last time (by its name's hash), so that only
@@ -389,7 +418,6 @@ static struct { uint64_t h, last; bool live; } seen_i[MAXI];
 #define MAXE 16
 static struct { char name[12]; uint64_t busy; } eng[MAXE];
 static int neng;
-static uint64_t ours_busy;
 
 static uint64_t hash_w(const wchar_t *s)
 {
@@ -417,12 +445,13 @@ static void stats_sample(void)
 		np = jl.n < 256 ? jl.n : 256;
 	for (unsigned i = 0; i < np; i++)
 		pids[i] = (DWORD)jl.ids[i];
+	pr_sweep(pids, np);
 	wchar_t wl[40];
 	MultiByteToWideChar(CP_UTF8, 0, luid_s, -1, wl, 40);
 
 	/* engines: "pid_1234_luid_0x..._phys_0_eng_0_engtype_3D", Running
 	   Time in 100 ns */
-	uint64_t add[MAXE] = { 0 }, add_ours = 0;
+	uint64_t add[MAXE] = { 0 }, add_pr[32] = { 0 }, mem_pr[32] = { 0 };
 	DWORD n;
 	PDH_RAW_COUNTER_ITEM_W *it = items(c_eng, &n);
 	for (unsigned k = 0; k < MAXI; k++)
@@ -454,8 +483,9 @@ static void stats_sample(void)
 			snprintf(eng[neng++].name, sizeof eng[0].name, "%s", kind);
 		if (e < neng)
 			add[e] += d;
-		if (!wcsncmp(nm, L"pid_", 4) && ours((DWORD)wcstoul(nm + 4, NULL, 10), pids, np) && !strcmp(kind, "3D"))
-			add_ours += d;
+		int q = wcsncmp(nm, L"pid_", 4) || strcmp(kind, "3D") ? -1 : pr_of((DWORD)wcstoul(nm + 4, NULL, 10), pids, np);
+		if (q >= 0)
+			add_pr[q] += d;
 	}
 	free(it);
 	for (unsigned k = 0; k < MAXI; k++)	/* (gone: its place free again) */
@@ -465,15 +495,20 @@ static void stats_sample(void)
 	   passed (processes' work on one engine overlaps in the counts) */
 	for (int e = 0; e < neng; e++)
 		eng[e].busy += add[e] < dt ? add[e] : dt;
-	ours_busy += add_ours < dt ? add_ours : dt;
+	for (int k = 0; k < 32; k++)
+		pr[k].busy += add_pr[k] < dt ? add_pr[k] : dt;
 
 	/* memory: ours (our processes' own on the adapter) and all of it */
 	uint64_t mine = 0, all = 0;
 	it = items(c_pmem, &n);
 	for (DWORD i = 0; it && i < n; i++)
-		if ((!wl[0] || wcsstr(it[i].szName, wl)) && !wcsncmp(it[i].szName, L"pid_", 4) &&
-		    ours((DWORD)wcstoul(it[i].szName + 4, NULL, 10), pids, np))
-			mine += (uint64_t)it[i].RawValue.FirstValue;
+		if ((!wl[0] || wcsstr(it[i].szName, wl)) && !wcsncmp(it[i].szName, L"pid_", 4)) {
+			int q = pr_of((DWORD)wcstoul(it[i].szName + 4, NULL, 10), pids, np);
+			if (q >= 0) {
+				mem_pr[q] += (uint64_t)it[i].RawValue.FirstValue;
+				mine += (uint64_t)it[i].RawValue.FirstValue;
+			}
+		}
 	free(it);
 	it = items(c_amem, &n);
 	for (DWORD i = 0; it && i < n; i++)
@@ -498,11 +533,13 @@ static void stats_sample(void)
 			if (pass == 0 ? !strcmp(eng[e].name, "3D") : strcmp(eng[e].name, "3D") && eng[e].busy)
 				o += snprintf(t + o, sizeof t - (size_t)o, "engine %s %llu\n", eng[e].name,
 					      (unsigned long long)eng[e].busy);
-	/* client 0: RISC OS's contexts (rol-3d 0.19 sends no process number,
-	   so Linux3D has 0 for each: this is "this program"); client 1, not
-	   one of ours: the rest of the memory in use */
-	o += snprintf(t + o, sizeof t - (size_t)o, "client 0 %llu %llu\n", (unsigned long long)ours_busy,
-		      (unsigned long long)mine);
+	/* each player's process, which Linux3D has the contexts of (rol-3d
+	   0.20 on sends its number); client 1, not one of ours: the rest of
+	   the memory in use */
+	for (int k = 0; k < 32; k++)
+		if (pr[k].pid)
+			o += snprintf(t + o, sizeof t - (size_t)o, "client %lu %llu %llu\n", pr[k].pid,
+				      (unsigned long long)pr[k].busy, (unsigned long long)mem_pr[k]);
 	o += snprintf(t + o, sizeof t - (size_t)o, "client 1 0 %llu\n", (unsigned long long)(all > mine ? all - mine : 0));
 	snprintf(t + o, sizeof t - (size_t)o, "end\n");
 	AcquireSRWLockExclusive(&stats_lock);
@@ -605,8 +642,13 @@ int64_t risc3d_win_connect(const char *name, size_t len, struct sockaddr_un *out
 	bool is_ctx = len == 6 && !memcmp(name, "rol-3d", 6);
 	bool is_info = len == 11 && !memcmp(name, "rol-3d-info", 11);
 	bool is_stats = len == 12 && !memcmp(name, "rol-3d-stats", 12);
-	*ctx = is_ctx;
-	if (!is_ctx && !is_info && !is_stats)
+	/* "rol-3d-<pid>": a context sharing the objects of one that player
+	   process has (rol-3d 0.20 on), a thread of it; it listens there */
+	bool is_share = len > 7 && len < 18 && !memcmp(name, "rol-3d-", 7);
+	for (size_t i = 7; is_share && i < len; i++)
+		is_share = name[i] >= '0' && name[i] <= '9';
+	*ctx = is_ctx || is_share;
+	if (!is_ctx && !is_info && !is_stats && !is_share)
 		return -ECONNREFUSED;
 	memset(out, 0, sizeof *out);
 	out->sun_family = AF_UNIX;
@@ -614,7 +656,10 @@ int64_t risc3d_win_connect(const char *name, size_t len, struct sockaddr_un *out
 	int64_t r = -ECONNREFUSED;
 	if (!setup())
 		goto done;
-	if (is_stats) {
+	if (is_share) {
+		snprintf(out->sun_path, sizeof out->sun_path, "%s\\share-%.*s", dir, (int)(len - 7), name + 7);
+		r = 0;
+	} else if (is_stats) {
 		snprintf(out->sun_path, sizeof out->sun_path, "%s\\rol-3d-stats", dir);
 		r = stats_listen(out->sun_path) ? 0 : -ECONNREFUSED;
 	} else if (is_info) {

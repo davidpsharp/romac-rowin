@@ -1,7 +1,7 @@
-Tarmac 0.3.2
-describe v0.3.2-0-g66d17ff
-branch release-0.3.2
-commit 66d17ff0819c8505d3b5271956072a9efe0bd8c1
+Tarmac 0.3.3
+describe v0.3.3-0-g4c73c88
+branch release-0.3.3
+commit 4c73c881352fcb952919ae99c90c5466b4168a68
 source https://davidsharp.com/tarmac
 processors a72
-built 2026-12-27 15:24 UTC on windows x86_64
+built 2027-01-02 00:09 UTC on windows x86_64

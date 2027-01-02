@@ -178,8 +178,9 @@ static void *reader(void *arg)
 			case C_VERSION:
 				/* 3: we take relative moves (ev_mouse_rel) and want
 				   the pointer's position (c_pointer_pos) and when it
-				   goes off: SocketKVM from 5.31-29 (8 November 2026) */
-				send_report(R_VERSION, 3, 0, 0);
+				   goes off: SocketKVM from 5.31-29 (8 November 2026). 4: we
+				   draw 2, 4 and 16 colours, which it offers from 5.31-46 */
+				send_report(R_VERSION, 4, 0, 0);
 				break;
 			case C_POINTER:	/* width, height, active x, y; visible */
 				if (s >= 9) {
@@ -571,6 +572,7 @@ static int riscos_key(unsigned short k)
 		[0x60] = 0x05, [0x61] = 0x06, [0x62] = 0x07, [0x63] = 0x03,	/* F5 F6 F7 F3 */
 		[0x64] = 0x08, [0x65] = 0x09, [0x67] = 0x0B, [0x69] = 0x0D,	/* F8 F9 F11 F13(Print) */
 		[0x6B] = 0x0E, [0x6D] = 0x0A, [0x6F] = 0x0C, [0x71] = 0x0F,	/* F14(Scroll) F10 F12 F15(Break) */
+		[0x6E] = 0x71,							/* a PC keyboard's Menu: the Menu button */
 		[0x72] = 0x1F, [0x73] = 0x20, [0x74] = 0x21, [0x75] = 0x34,	/* Help(Insert) Home PgUp Delete */
 		[0x76] = 0x04, [0x77] = 0x35, [0x78] = 0x02, [0x79] = 0x36,	/* F4 End(Copy) F2 PgDn */
 		[0x7A] = 0x01, [0x7B] = 0x62, [0x7C] = 0x64, [0x7D] = 0x63,	/* F1 Left Right Down */
@@ -3558,8 +3560,20 @@ static int read_strings(const char *path, char **v, int n, int max)
 	return n;
 }
 
+extern char **environ;
+
+/* the settings the launcher saves (apps/romac/romac), by their names' starts */
+static bool own_setting(const char *e)
+{
+	static const char *const own[] = { "ROMAC_", "RUNWAY_", "RISC_OS_", "ROL_", "TARMAC_" };
+	for (size_t i = 0; i < sizeof own / sizeof *own; i++)
+		if (!strncmp(e, own[i], strlen(own[i])))
+			return true;
+	return false;
+}
+
 /* Restart RISC OS: the launcher runs again, in this process, with what it
-   was first given (its environment and arguments, saved in
+   was first given (its settings and arguments, saved in
    ROMAC_LAUNCH_SAVED-env and -args) and the window's place and size
    (saveForRestart), so the app's files and RoMac's settings are read afresh,
    as at a quit and reopen. Without a launcher: Runway itself again. */
@@ -3574,7 +3588,13 @@ static void restart_now(void)
 		static char *env[MAX + 8], *argv[258];
 		static char path[PATH_MAX + 16], kv[8][1024];
 		snprintf(path, sizeof path, "%s-env", s);
-		int ne = read_strings(path, env, 0, MAX);
+		/* this process's environment, but for our own settings: those are
+		   the saved ones, as the launcher was given them */
+		int ne = 0;
+		for (char **e = environ; *e && ne < MAX; e++)
+			if (!own_setting(*e))
+				env[ne++] = *e;
+		ne = read_strings(path, env, ne, MAX);
 		argv[0] = (char *)l;
 		snprintf(path, sizeof path, "%s-args", s);
 		int na = read_strings(path, argv, 1, 256);
@@ -4128,12 +4148,28 @@ static void show_hidden(bool on)
 	}
 }
 
+/* Out of full screen before a restart: RoMac starts again in the same
+   process, so macOS doesn't see it end, and would keep the old window's
+   desktop (Space) beside the new one's until RoMac quits. Not for long: a
+   locked Mac never finishes it */
+- (void)leaveFullScreen
+{
+	if (!(win.styleMask & NSWindowStyleMaskFullScreen))
+		return;
+	double t0 = now_s();
+	[win toggleFullScreen:nil];
+	while (full && now_s() - t0 < 3)
+		[NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+	rw_log("window: %s full screen before the restart, %.1f s", full ? "still in" : "left", now_s() - t0);
+}
+
 - (void)applicationWillTerminate:(NSNotification *)n
 {
 	appupdate_at_quit();	/* a new version downloaded: in place before a restart starts it */
 	risc3d_stop();	/* (this ends in _exit or an exec: no atexit handlers) */
 	if (restart_requested) {
 		[self saveForRestart];
+		[self leaveFullScreen];
 		restart_now();
 	}
 	rw_log("quitting cleanly: %s", quit_reason ? quit_reason : quit_reason_from_event());

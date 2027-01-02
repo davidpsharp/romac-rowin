@@ -299,7 +299,9 @@ struct wobj {
 	uint32_t mcursor;	/* UINT32_MAX: the end */
 };
 
-#define NFDS 1024
+/* RISC OS from 5.31-34 on keeps its dynamic areas' memfds at 1024 up, and
+   without them the desktop stays in a 640x480 mode (as in win/events.c) */
+#define NFDS 4096
 static struct wobj *fds[NFDS];
 static bool fd_cloexec[NFDS];
 static SRWLOCK fd_lock = SRWLOCK_INIT;

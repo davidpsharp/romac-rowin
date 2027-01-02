@@ -48,14 +48,19 @@ static struct obj *get(int fd)
 	return &objs[fd - R3DW_FD0];
 }
 
+/* (contexts that share are threads of one player) */
 static int add(struct obj *o)
 {
+	static SRWLOCK lock = SRWLOCK_INIT;
+	AcquireSRWLockExclusive(&lock);
 	for (int i = 0; i < NOBJ; i++)
 		if (!objs[i].used) {
 			objs[i] = *o;
 			objs[i].used = 1;
+			ReleaseSRWLockExclusive(&lock);
 			return R3DW_FD0 + i;
 		}
+	ReleaseSRWLockExclusive(&lock);
 	errno = EMFILE;
 	return -1;
 }
@@ -147,14 +152,13 @@ void *mmap(void *at, size_t len, int prot, int flags, int fd, int64_t off)
 		errno = EINVAL;
 		return (void *)-1;
 	}
-	return o->view + off;	/* (the memfd's own view: it lives as long as the player) */
+	return o->view + off;	/* (the memfd's own view, which munmap takes away) */
 }
 
 int munmap(void *p, size_t len)
 {
-	(void)p;
 	(void)len;
-	return 0;
+	return UnmapViewOfFile(p) ? 0 : -1;
 }
 
 /* ---- sockets ---- */
@@ -390,8 +394,10 @@ int r3dw_close(int fd)
 	}
 	if (o->s != INVALID_SOCKET)
 		closesocket(o->s);
-	/* a memfd's view stays: mmap's mapping is that view (the section goes
-	   with the player) */
+	/* a memfd's view stays: mmap's mapping is that view, until munmap
+	   (the section lasts as long as a view of it) */
+	if (o->sec)
+		CloseHandle(o->sec);
 	o->used = 0;
 	return 0;
 }
@@ -417,12 +423,32 @@ static SOCKET listen_at(const char *path, const char *event)
 		closesocket(l);
 		return INVALID_SOCKET;
 	}
-	HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, event);
+	HANDLE ev = event ? OpenEventA(EVENT_MODIFY_STATE, FALSE, event) : NULL;
 	if (ev) {
 		SetEvent(ev);
 		CloseHandle(ev);
 	}
 	return l;
+}
+
+/* Where contexts sharing this player's objects connect (rol-3d 0.20):
+   share-<this process> in the folder of the first one's socket, which
+   Runway gives them for RISC OS's "rol-3d-<pid>". */
+static char share_path[108];
+
+int rowin_share_listen(void)
+{
+	struct obj o = { 0 };
+	o.s = share_path[0] ? listen_at(share_path, NULL) : INVALID_SOCKET;
+	if (o.s == INVALID_SOCKET)
+		return -1;
+	return add(&o);
+}
+
+void rowin_share_end(void)
+{
+	if (share_path[0])
+		DeleteFileA(share_path);
 }
 
 /* one context: the connection Runway makes at path (within 30 s) */
@@ -431,6 +457,10 @@ int rowin_accept_one(const char *path, const char *event, const char *runway_pid
 	runway = OpenProcess(PROCESS_DUP_HANDLE, FALSE, (DWORD)strtoul(runway_pid, NULL, 10));
 	if (!runway)
 		fprintf(stderr, "rowin-3d: can't reach RoWin's process (%lu)\n", GetLastError());
+	const char *sep = strrchr(path, '\\');
+	if (sep && (size_t)snprintf(share_path, sizeof share_path, "%.*s\\share-%lu", (int)(sep - path), path,
+				    GetCurrentProcessId()) >= sizeof share_path)
+		share_path[0] = 0;	/* (too long for a socket's name: none can share) */
 	SOCKET l = listen_at(path, event);
 	if (l == INVALID_SOCKET)
 		return -1;

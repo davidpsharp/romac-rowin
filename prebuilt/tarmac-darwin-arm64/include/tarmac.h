@@ -31,6 +31,9 @@
  * from any thread. Everything else must be called from the thread that calls
  * tarmac_run(), or while tarmac_run() is not running. Callbacks are made on
  * the thread that called tarmac_run().
+ * On RISC OS, UnixLib's threads take turns on one processor, and it doesn't
+ * switch them while TARMAC_ENGINE_NATIVE's code runs, so a thread of the
+ * same program can't end a run there: give each run a limited count.
  */
 
 #ifndef TARMAC_H
@@ -51,7 +54,7 @@ extern "C" {
 
 #define TARMAC_VERSION_MAJOR 0
 #define TARMAC_VERSION_MINOR 3
-#define TARMAC_VERSION_PATCH 2
+#define TARMAC_VERSION_PATCH 3
 
 typedef struct tarmac tarmac;
 
@@ -75,7 +78,38 @@ typedef enum tarmac_model {
 	   the halfword and long multiply instructions, and needs read_half and
 	   write_half. */
 	TARMAC_ARM610 = 610,
+	/* The ARM710 of later Risc PCs, and the processor in the ARM7500 of the
+	   A7000 (the chip's video, sound and I/O are the host's): the ARM610,
+	   but with late aborts only (L in CP15 register 1 always reads 1), the R
+	   bit in that register, and no external coprocessors, so the cp_*
+	   callbacks are never called and their instructions are undefined.
+	   Checked against the data sheets only, not yet against a chip. The CP15
+	   IDs are 0x41047100 (the ARM710a's; its data sheet also gives
+	   0x41067100) and 0x41027100 (by which RISC OS knows the ARM7500; its
+	   data sheet gives none). A write that the host aborts is
+	   always a data abort, even where the program has made the memory
+	   bufferable, when the ARM710 would ignore it. */
+	TARMAC_ARM710 = 710,
+	TARMAC_ARM7500 = 7500,
 	TARMAC_SA110 = 110,
+	/* The ARM7TDMI (ARMv4T: the SA-110's instructions with 16-bit Thumb and
+	   BX), as in the Game Boy Advance. It has no MMU, no CP15 and no 26-bit
+	   modes, resets into TARMAC_MODE_SVC32, and coprocessors are the cp_*
+	   callbacks', number 15 too. Needs read_half and write_half. It runs on
+	   the interpreter alone so far: tarmac_set_engine returns false for the
+	   others, and the library has it only if built with it
+	   (TARMAC_EMULATED_SUPPORT=arm7tdmi, or "all;arm7tdmi"). It counts
+	   instructions, not cycles. Where the architecture says a result is
+	   unpredictable and the chip's hasn't been measured (docs/ARM7.md, 4.4),
+	   the run stops with TARMAC_EXIT_UNSUPPORTED at the instruction. One such
+	   case doesn't stop: C after MULS and the other multiplies that set the
+	   flags is left as it was, which the chip doesn't always do. As on the
+	   chip, the two instructions after the one running have been fetched
+	   already, and run as they were fetched even if it, or the host, then
+	   writes over them; a branch, or tarmac_set_reg of R15, fetches afresh.
+	   In ARM state R15 may have bit 1 set, after a branch to such an
+	   address; the instructions are fetched from the word it is in. */
+	TARMAC_ARM7TDMI = 7,
 	/* The Cortex-A72's 32-bit Arm (AArch32) state, ARMv8.0
 	   with Thumb, VFPv4 and Advanced SIMD, as on the Raspberry Pi 4 (CP15
 	   ID 0x410FD083). Its 64-bit Arm (AArch64) state isn't emulated. It is
@@ -290,8 +324,9 @@ typedef struct tarmac_physical_map {
 tarmac *tarmac_create(tarmac_model model, const tarmac_host *host);
 void    tarmac_destroy(tarmac *cpu);
 
-/* As tarmac_create, with a profile: a way of running the model
-   that leaves part of the processor to the host, chosen when it is created.
+/* As tarmac_create, with a profile, chosen when it is created: a way of
+   running the model that leaves part of the processor to the host, or
+   something fitted beside it.
    Returns NULL for a profile the model doesn't have; profile 0 is the
    model as tarmac_create makes it.
 
@@ -306,7 +341,8 @@ void    tarmac_destroy(tarmac *cpu);
        privileged instructions are undefined: MRS and MSR of an SPSR, LDM
        and STM with ^, exception returns, SRS and RFE, and CP15 but for
        the thread ID registers (MRC p15,0,Rd,c13,c0,3 reads TPIDRURO, and
-       c13,c0,2 is TPIDRURW). So are MRS of the CPSR, MSR of its control,
+       c13,c0,2 is TPIDRURW), the CP15 barriers, and MRC of PMUSERENR
+       (c9,c14,0), which reads 0: no performance counters. So are MRS of the CPSR, MSR of its control,
        extension and status fields, and CPS, outside the regions given to
        tarmac_set_privileged_regions (MRS reads the host's byte there
        instead, with tarmac_set_virtual_mode_byte). The MMU is off, and
@@ -314,10 +350,27 @@ void    tarmac_destroy(tarmac *cpu);
        on; memory is the physical map, a page table
        (tarmac_set_page_table), the flat map or the callbacks.
    TARMAC_PROFILE_SWP (TARMAC_CORTEX_A72): SWP and SWPB run as on ARMv7.
-       The Cortex-A72 doesn't have them (ARMv8 removed them). */
+       The Cortex-A72 doesn't have them (ARMv8 removed them).
+   TARMAC_PROFILE_FPA (TARMAC_ARM2, TARMAC_ARM3, TARMAC_ARM610, TARMAC_ARM710,
+       TARMAC_ARM7500 and TARMAC_SA110): Acorn's floating point coprocessor,
+       the FPA10 or FPA11, as coprocessors 1 and 2, which the cp_* callbacks
+       then never see; the other coprocessors are still the host's, but on the
+       ARM710 and ARM7500, which have none, they are undefined as ever. It does
+       what the chip does. The instructions the chip leaves to software (SQT,
+       RMF, RND, SIN and its like, packed decimal), and those that raise a
+       floating point exception whose trap is enabled, are undefined, for the
+       support code in version 4 of RISC OS's FPEmulator module, which finds
+       the FPA itself and turns it on: from reset it is off, and all its
+       instructions but RFC and WFC are undefined. No Acorn machine had one
+       beside an ARM610, ARM710 or StrongARM; an ARM7500 with one is nearly the
+       A7000+'s ARM7500FE, but has the ARM7500's ID. Its registers are part of
+       a saved state, which loads only into a processor that has it too. A
+       library built without it (TARMAC_EMULATED_SUPPORT) doesn't have the
+       profile. */
 enum {
 	TARMAC_PROFILE_USER_ONLY = 1u << 0,
-	TARMAC_PROFILE_SWP = 1u << 1
+	TARMAC_PROFILE_SWP = 1u << 1,
+	TARMAC_PROFILE_FPA = 1u << 2
 };
 tarmac *tarmac_create_profile(tarmac_model model, const tarmac_host *host, unsigned profile);
 
@@ -483,6 +536,10 @@ bool    tarmac_set_no_execute_regions(tarmac *cpu, const uint32_t (*ranges)[2], 
                                an LDM or STM may have made some of its
                                accesses.
    TARMAC_EXIT_BKPT            BKPT, with the profile.
+   TARMAC_EXIT_IDLE            WFI, without the profile and with neither
+                               interrupt line asserted; `pc` is its address
+                               and R15 is after it. The host may sleep until
+                               it has an interrupt to assert, then run on.
    Except for SVC, R15 is left at the instruction, so running again runs
    it again unless the host changes R15, and the registers and PSR are as
    they were before it. Every return from tarmac_run() also closes the
@@ -501,7 +558,8 @@ typedef enum tarmac_exit_reason {
 	TARMAC_EXIT_PREFETCH_ABORT,
 	TARMAC_EXIT_DATA_ABORT,
 	TARMAC_EXIT_BKPT,
-	TARMAC_EXIT_BREAKPOINT	/* reserved: host breakpoints, not built */
+	TARMAC_EXIT_BREAKPOINT,	/* reserved: host breakpoints, not built */
+	TARMAC_EXIT_IDLE
 } tarmac_exit_reason;
 
 enum {
@@ -759,9 +817,12 @@ size_t   tarmac_disassemble_thumb(uint32_t address, uint32_t instruction, char *
    pages the page map maps for reading is translated, so a host without a
    page map runs as with the interpreter.
    TARMAC_ENGINE_NATIVE is TARMAC_ENGINE_THREADED with the chunks compiled
-   to native code, on 64-bit Arm (AArch64) and x86-64 hosts.
+   to native code, on 64-bit Arm (AArch64) and x86-64 hosts, and on 32-bit
+   Arm hosts (ARMv7 and later, Linux and RISC OS 5) for the ARM1 to the
+   SA-110, but not the ARM7TDMI or Cortex-A72.
    Returns false if `engine` is not one of these, or is TARMAC_ENGINE_NATIVE
-   on a host without native code. */
+   on a host without native code for the processor, or for any but the interpreter on the
+   ARM7TDMI. */
 typedef enum tarmac_engine {
 	TARMAC_ENGINE_INTERPRETER = 0,
 	TARMAC_ENGINE_ARMLETS = 1,
@@ -845,9 +906,9 @@ void    tarmac_set_armlet_chunks(tarmac *cpu, bool armlets);
    at a time, so a program whose code in use is bigger than the cache keeps
    translating code again, and runs slower.
    The default suits the model and the host: native code of the host's
-   RAM / 32, at least 16 MB (32 MB for the ARM610), and at most 32 MB for
-   the ARM2, ARM250 and ARM3, 64 MB for the ARM610 and SA-110 and 128 MB
-   for the Cortex-A72 (the most AArch64's branches reach); a
+   RAM / 32, at least 16 MB (32 MB for the ARM610, ARM710 and ARM7500), and at most
+   32 MB for the ARM2, ARM250 and ARM3, 64 MB for those three and the
+   SA-110 and 128 MB for the Cortex-A72 (the most AArch64's branches reach); a
    chunk for every 3 KB of that, rounded down to a power of two (8,192 for
    32 MB); 64 armlets a chunk. Each chunk holds about 1.8 KB besides,
    its memory touched only once the chunk is first used, so a cache bigger
@@ -1069,7 +1130,11 @@ void    tarmac_invalidate_all_code(tarmac *cpu);
        that a processor sharing a monitor that sees what the caller stores
        after it, and then makes an ISB, runs the new code. It doesn't wait:
        host memory about to be freed or used again must wait until each
-       processor has left its run or run another chunk.
+       processor has left its run or run another chunk. So must a page taken
+       out of the map and put back with other code in it: take it out,
+       discard its code on each processor, wait for each (tarmac_stop() and
+       its run's return), and only then write it and put it back. Without
+       the wait a processor may run what the page held before.
    tarmac_physical_map_changed_shared: the host has changed or cleared
        entries of the physical map `cpu` uses (tarmac_set_physical_map),
        which processors may share, from any thread: `cpu` sets the same map

@@ -1,0 +1,12 @@
+# Updates (Configure's) in a 1024 x 768 desktop: Check, Install, Details. (Clicks where
+# the buttons are in both sizes of its window, riscos-harddisc 1.0.0081 and 1.0.0094)
+20 shot u1-open
+21 move 310 581
+22 click 310 581 0x70
+42 shot u2-checked
+43 move 451 581
+44 click 451 581 0x70
+100 move 756 581
+101 click 756 581 0x70
+104 shot u3-installed
+107 quit

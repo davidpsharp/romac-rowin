@@ -170,8 +170,9 @@ static void message(const uint32_t *w, ssize_t n)
 		break;
 	case C_VERSION:
 		/* 3: we take relative moves (R_MOUSE_REL) and want the LEDs
-		   (2), and the pointer's position and when it goes off (3) */
-		send_report(R_VERSION, 3, 0, 0);
+		   (2), and the pointer's position and when it goes off (3), and
+		   draw 2, 4 and 16 colours (4), offered from 5.31-46 */
+		send_report(R_VERSION, 4, 0, 0);
 		break;
 	case C_POINTER:	/* width, height, active x, y; visible */
 		if (n >= 9) {
@@ -706,6 +707,7 @@ static int riscos_key(WPARAM vk, LPARAM lp)
 		case 0x51: return 0x36;	/* Page Down */
 		case 0x52: return 0x1F;	/* Insert */
 		case 0x53: return 0x34;	/* Delete */
+		case 0x5D: return 0x71;	/* Menu: RISC OS's Menu button, at the pointer */
 		default: return -1;
 		}
 	if (sc == 0x01)

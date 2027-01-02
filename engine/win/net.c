@@ -1263,9 +1263,31 @@ int net_fionread(void *sk)
 /* Inet$Resolvers (RISC OS makes RISC_OS_Inet_Resolvers a system variable at
    start), and ROOT/etc/resolv.conf and hosts for programs that read them,
    from Windows's settings */
+static bool lan_interface(char *name, size_t size);
+static char **env_add(char **envp, const char *name, const char *value)
+{
+	size_t n = 0, l = strlen(name);
+	for (; envp[n]; n++)
+		if (!strncmp(envp[n], name, l) && envp[n][l] == '=')
+			return envp;	/* (already set: kept) */
+	char **e = malloc((n + 2) * sizeof *e);
+	char *v = malloc(l + strlen(value) + 2);
+	memcpy(e, envp, n * sizeof *e);
+	sprintf(v, "%s=%s", name, value);
+	e[n] = v;
+	e[n + 1] = NULL;
+	return e;
+}
 char **net_env(char **envp, const char *root)
 {
 	net_init();
+	/* Inet$EtherType, which RISC OS on Linux sets too: the interface
+	   LanManFS takes its address from */
+	char lan[32];
+	if (lan_interface(lan, sizeof lan)) {
+		envp = env_add(envp, "RISC_OS_Inet_EtherType", lan);
+		rw_log("net: Inet$EtherType %s", lan);
+	}
 	char list[256] = "";
 	ULONG len = 0;
 	GetNetworkParams(NULL, &len);
@@ -1309,20 +1331,8 @@ char **net_env(char **envp, const char *root)
 	}
 	if (!*list)
 		return envp;
-	for (size_t i = 0; envp[i]; i++)
-		if (!strncmp(envp[i], "RISC_OS_Inet_Resolvers=", 23))
-			return envp;
-	size_t n = 0;
-	while (envp[n])
-		n++;
-	char **e = malloc((n + 2) * sizeof *e);
-	memcpy(e, envp, n * sizeof *e);
-	char *v = malloc(strlen(list) + 32);
-	sprintf(v, "RISC_OS_Inet_Resolvers=%s", list);
-	e[n] = v;
-	e[n + 1] = NULL;
 	rw_log("net: name servers %s", list);
-	return e;
+	return env_add(envp, "RISC_OS_Inet_Resolvers", list);
 }
 
 /* ---- the network's state for Configure (as RoMac's mac/net.m) ----
@@ -1576,6 +1586,26 @@ static int if_list(struct ifent *e, int max)
 		}
 	free(aa);
 	return n;
+}
+
+/* The local network's interface: the one traffic for elsewhere leaves by, or
+   else the first that's up. Nothing is sent. */
+static bool lan_interface(char *name, size_t size)
+{
+	struct ifent e[32];
+	int n = if_list(e, 32), best = -1;
+	DWORD out = 0;
+	if (GetBestInterface(inet_addr("192.0.2.1"), &out) != NO_ERROR)	/* (an address for documentation) */
+		out = 0;
+	for (int i = 0; i < n; i++) {
+		if (e[i].loop || !e[i].has_addr || !(e[i].flags & 1))
+			continue;
+		if (best < 0 || (out && e[i].index == out))
+			best = i;
+	}
+	if (best >= 0)
+		snprintf(name, size, "%s", e[best].name);
+	return best >= 0;
 }
 
 static void sin_put(uint8_t *g, uint32_t a)

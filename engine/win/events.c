@@ -347,7 +347,7 @@ int64_t sys_timer_delete(int32_t id)
 
 /* ---- signal-driven I/O: the bookkeeping (stage 2 sends the signals) ---- */
 
-#define NFDS 1024
+#define NFDS 4096	/* as in win/syscall.c */
 static struct {
 	bool on;
 	bool full;

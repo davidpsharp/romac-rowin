@@ -678,6 +678,7 @@ static void set_entries(uint32_t first, uint32_t n)
 					continue;
 				}
 				if (!hp_null[hp]) {
+					mb_flat[p >> 8] = 0;	/* (unpark would put the NULLs back as they are) */
 					for (unsigned i = 0; i < PER_HPAGE; i++) {
 						rd_pages[(p + i) >> 8][(p + i) & 255] = NULL;
 						wr_pages[(p + i) >> 8][(p + i) & 255] = NULL;

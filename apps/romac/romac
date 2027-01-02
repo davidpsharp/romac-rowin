@@ -28,12 +28,19 @@ case "$a" in
 *.*|*' '*) echo "romac: RISC OS can't use a path with '.' or spaces: $a" >&2; exit 1 ;;
 esac
 bin=${ROMAC_BIN:-$repo/build-mac/runway}
-# what this launch was given (its environment and arguments), so Restart
+# what this launch was given (its settings and arguments), so Restart
 # RISC OS launches again just so: the app's files and RoMac's settings read
 # afresh, as at a quit and reopen (macwin.m, restart_now)
 mkdir -p "$a"
-env -0 > "$a/launch-env"
-if [ $# -gt 0 ]; then printf '%s\0' "$@"; fi > "$a/launch-args"
+# (only RoMac's own settings, for this user's eyes: from a terminal the
+# environment can have passwords and the like in it. Restart takes the rest
+# from the running RoMac's)
+(
+	umask 077
+	rm -f "$a/launch-env" "$a/launch-args"
+	env -0 | LC_ALL=C grep -zE '^(ROMAC|RUNWAY|RISC_OS|ROL|TARMAC)_' > "$a/launch-env" || :
+	if [ $# -gt 0 ]; then printf '%s\0' "$@"; fi > "$a/launch-args"
+)
 export ROMAC_LAUNCHER="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" ROMAC_LAUNCH_SAVED="$a/launch"
 upd=$res/runway-update
 [ -x "$upd" ] || upd=$repo/tools/runway-update

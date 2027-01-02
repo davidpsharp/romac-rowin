@@ -54,6 +54,8 @@ RISC OS uses three mouse buttons:
 
 - **No middle button?** Turn off **Settings → RISC OS Mouse Button Order**: the right button
   is then Menu and the middle Adjust.
+- **A Menu key** on a PC's keyboard (usually to the right of the space bar) works as the Menu
+  button too.
 - **RoMac:** a trackpad's secondary click (two-finger click) is always Menu.
 - **RoWin:** a mouse's back or forward button is Menu too. If a mouse's own software sends a
   button as a left click, set that button to Middle Click there to use it as Menu.

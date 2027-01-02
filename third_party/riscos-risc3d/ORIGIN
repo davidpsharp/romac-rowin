@@ -1,9 +1,9 @@
-github.com/adyoull/riscos-risc3d as of 2026-11-18 ("!RISC3D 0.05-1 for release 0.11"),
+github.com/adyoull/riscos-risc3d at 11f3cd3, 2026-12-28 ("Release RISC3D 0.50"; rol-3d 0.22),
 Andy Youll's, MIT licence (LICENSE). Unchanged: RoMac's and RoWin's changes are in
 apps/romac/risc3d and apps/rowin/risc3d.
 
-Only what the 3D players' builds use is kept: linux/ (the player, rol-3d.c, and its ES 1
-conversion), proto/ (gen.py, which makes the command tables, its Khronos registry and the
+Only what the 3D players' builds use is kept: linux/ (the player, rol-3d.c, its ES 1
+conversion, and its Linux GPU figures, which the Mac and Windows builds leave out), proto/ (gen.py, which makes the command tables, its Khronos registry and the
 shared header), docs/surface/ (read by gen.py), include/ (the Khronos headers), and lib/ (the
 RISC OS side of the protocol, which the player's comments refer to). art/, common/, demo/,
 kit/, modules/, test/, docs/DRIVER-GUIDE.md and CHANGELOG.md are left out. Allowed as a source

@@ -295,6 +295,16 @@ static void start(const wchar_t *file, const char *name)
 	size_t rl = strlen(req);
 	while (rl > 0 && (req[rl - 1] == '\n' || req[rl - 1] == '\r'))
 		req[--rl] = 0;
+	/* its install's first pass looks for a newer Linux side and Updates, to
+	   install those two alone: exit status 3 says neither has one, and it
+	   sends the whole install (full-upgrade), which does them all here. (A
+	   Mac's shell gives 3 by itself, having no apt; cmd.exe can't read it) */
+	if (!tty && !strncmp(req, "apt list --upgradable ", 22) && updates_line("", uline, 2400)) {
+		write_file(name, "out", "");
+		rw_log("cmd: %s: Updates: its first pass has nothing to do", name);
+		answer(name, 3);
+		return;
+	}
 	if (!upd && !tty && !strncmp(req, "stdbuf ", 7)) {
 		if (!updates_line(req, uline, 2400)) {
 			write_file(name, "out", "RoWin can't do that update from here.\n");

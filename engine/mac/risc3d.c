@@ -71,6 +71,24 @@ static bool player_path(char *p, size_t n)
 	return access(p, X_OK) == 0;
 }
 
+/* what the player puts in its folder, taken away: its sockets ("rol-3d",
+   "rol-3d-info", "rol-3d-stats", and "rol-3d-<pid>" for each context
+   others can share with) and its log */
+static void empty_dir(const char *f)
+{
+	DIR *d = opendir(f);
+	if (!d)
+		return;
+	struct dirent *e;
+	while ((e = readdir(d)))
+		if (!strncmp(e->d_name, "rol-3d", 6) || !strcmp(e->d_name, "log")) {
+			char p[PATH_MAX];
+			snprintf(p, sizeof p, "%s/%s", f, e->d_name);
+			unlink(p);
+		}
+	closedir(d);
+}
+
 /* A folder an earlier RoMac left (one stopped by force, or that crashed):
    gone, when no player answers at its socket. Not one made in the last
    minute: another RoMac's player may be about to make its sockets there
@@ -96,12 +114,8 @@ static void sweep(const char *t)
 				close(fd);
 			if (live)
 				continue;
-			static const char *const names[] = { "rol-3d", "rol-3d-info", "log", "rol-3d-stats" };
-			for (int i = 0; i < 4; i++) {
-				snprintf(p, sizeof p, "%s/%s/%s", t, e->d_name, names[i]);
-				unlink(p);
-			}
 			snprintf(p, sizeof p, "%s/%s", t, e->d_name);
+			empty_dir(p);
 			rmdir(p);	/* (only when empty: anything else in it stays) */
 		}
 	closedir(d);
@@ -139,15 +153,7 @@ void risc3d_stop(void)
 		kill(player, SIGTERM);
 	player = 0;
 	if (dir[0]) {
-		char p[PATH_MAX];
-		snprintf(p, sizeof p, "%s/rol-3d", dir);
-		unlink(p);
-		snprintf(p, sizeof p, "%s/rol-3d-info", dir);
-		unlink(p);
-		snprintf(p, sizeof p, "%s/log", dir);
-		unlink(p);
-		snprintf(p, sizeof p, "%s/rol-3d-stats", dir);
-		unlink(p);
+		empty_dir(dir);
 		rmdir(dir);
 		dir[0] = 0;
 	}
@@ -218,7 +224,7 @@ static bool start_player(void)
 /* ---- "rol-3d-stats": the GPU's figures, for Linux3D 0.07 on ---- */
 
 static pthread_mutex_t stats_lock = PTHREAD_MUTEX_INITIALIZER;
-static char stats_text[512];		/* the latest answer, "" before the first sample */
+static char stats_text[2048];		/* the latest answer, "" before the first sample */
 
 static uint64_t now_ns(void)
 {
@@ -262,7 +268,27 @@ static uint64_t gpu_mem_limit(void)
    so each one's last value is kept and only what it added is counted. */
 #define MAXCL 512
 static struct { uint64_t id; uint64_t last; bool live; } seen_cl[MAXCL];
-static uint64_t add_all, add_ours;	/* added since the last sample */
+static uint64_t add_all;		/* added since the last sample */
+/* our players' processes, one for each context (or contexts that share),
+   and the GPU's time for each: Linux3D has the process numbers (rol-3d
+   0.20 on), and finds a program's own figures by them */
+#define MAXPR 32
+static struct { int pid; bool live; uint64_t add, tot, out, ring[9]; } pr[MAXPR];
+static int pr_of(int pid)
+{
+	int f = -1;
+	for (int k = 0; k < MAXPR; k++) {
+		if (pr[k].pid == pid)
+			return k;
+		if (!pr[k].pid && f < 0)
+			f = k;
+	}
+	if (f >= 0) {
+		memset(&pr[f], 0, sizeof pr[f]);
+		pr[f].pid = pid;
+	}
+	return f;
+}
 
 static bool our_process(int pid)
 {
@@ -282,6 +308,8 @@ static void count_clients(io_registry_entry_t acc)
 		return;
 	for (int k = 0; k < MAXCL; k++)
 		seen_cl[k].live = false;
+	for (int k = 0; k < MAXPR; k++)
+		pr[k].live = false;
 	io_registry_entry_t c;
 	while ((c = IOIteratorNext(it))) {
 		CFTypeRef who = IORegistryEntryCreateCFProperty(c, CFSTR("IOUserClientCreator"), NULL, 0);
@@ -319,11 +347,15 @@ static void count_clients(io_registry_entry_t acc)
 			if (k < MAXCL) {
 				if (t > seen_cl[k].last) {
 					add_all += t - seen_cl[k].last;
-					if (ours)
-						add_ours += t - seen_cl[k].last;
+					int q = ours ? pr_of(pid) : -1;
+					if (q >= 0)
+						pr[q].add += t - seen_cl[k].last;
 				}
 				seen_cl[k].last = t;
 				seen_cl[k].live = true;
+				int q = ours ? pr_of(pid) : -1;
+				if (q >= 0)
+					pr[q].live = true;
 			}
 		}
 		IOObjectRelease(c);
@@ -332,6 +364,9 @@ static void count_clients(io_registry_entry_t acc)
 	for (int k = 0; k < MAXCL; k++)	/* (gone: its place free again) */
 		if (!seen_cl[k].live)
 			seen_cl[k].id = 0;
+	for (int k = 0; k < MAXPR; k++)
+		if (!pr[k].live)
+			pr[k].pid = 0;
 }
 
 /* one sample: the accelerator's PerformanceStatistics and our clients */
@@ -341,8 +376,8 @@ static void stats_sample(void)
 	   the totals given out grow at the rate of the last 2 seconds (a ring
 	   of quarter-second samples), not in those steps: Linux3D's readers
 	   (twice a second) would see the GPU busy and idle by turns */
-	static uint64_t last_ns, busy_ns, ours_ns, all_tot, ours_tot;
-	static struct { uint64_t t, all, ours; } ring[9];
+	static uint64_t last_ns, busy_ns, all_tot;
+	static struct { uint64_t t, all; } ring[9];
 	static unsigned ri, rn;
 	static bool primed;
 	io_iterator_t it;
@@ -365,26 +400,31 @@ static void stats_sample(void)
 	/* the GPU's work since the last sample, at most the time that passed
 	   (clients' work overlaps); the first sample only notes where each
 	   client is */
-	if (primed) {
+	if (primed)
 		all_tot += add_all;
-		ours_tot += add_ours;
+	for (int k = 0; k < MAXPR; k++) {
+		if (primed)
+			pr[k].tot += pr[k].add;
+		pr[k].add = 0;
+		pr[k].ring[ri] = pr[k].tot;
 	}
 	primed = true;
-	add_all = add_ours = 0;
-	ring[ri].t = now, ring[ri].all = all_tot, ring[ri].ours = ours_tot;
+	add_all = 0;
+	ring[ri].t = now, ring[ri].all = all_tot;
 	unsigned old = rn < 9 ? 0 : (ri + 1) % 9;
 	ri = (ri + 1) % 9;
 	if (rn < 9)
 		rn++;
 	if (last_ns && now > ring[old].t) {
 		double span = (double)(now - ring[old].t), dt = (double)(now - last_ns);
-		double fa = (double)(all_tot - ring[old].all) / span, fo = (double)(ours_tot - ring[old].ours) / span;
+		double fa = (double)(all_tot - ring[old].all) / span;
 		if (fa > 1)
 			fa = 1;			/* (clients' work overlaps) */
-		if (fo > fa)
-			fo = fa;
 		busy_ns += (uint64_t)(fa * dt);
-		ours_ns += (uint64_t)(fo * dt);
+		for (int k = 0; k < MAXPR; k++) {
+			double fo = (double)(pr[k].tot - pr[k].ring[old]) / span;
+			pr[k].out += (uint64_t)((fo > fa ? fa : fo) * dt);
+		}
 	}
 	last_ns = now;
 	uint64_t limit = gpu_mem_limit();
@@ -393,10 +433,12 @@ static void stats_sample(void)
 	if (limit)
 		n += snprintf(t + n, sizeof t - (size_t)n, "memlimit %llu\n", (unsigned long long)limit);
 	n += snprintf(t + n, sizeof t - (size_t)n, "engine GPU %llu\n", (unsigned long long)busy_ns);
-	/* client 0: RISC OS's contexts (rol-3d 0.19 sends no process number,
-	   so Linux3D has 0 for each: this is "this program"), with no memory
-	   of their own known; client 1, not one of ours: the memory in use */
-	n += snprintf(t + n, sizeof t - (size_t)n, "client 0 %llu 0\n", (unsigned long long)ours_ns);
+	/* each player's process, which Linux3D has the contexts of, with no
+	   memory of its own known; client 1, not one of ours: the memory in
+	   use */
+	for (int k = 0; k < MAXPR; k++)
+		if (pr[k].pid)
+			n += snprintf(t + n, sizeof t - (size_t)n, "client %d %llu 0\n", pr[k].pid, (unsigned long long)pr[k].out);
 	if (inuse >= 0)
 		n += snprintf(t + n, sizeof t - (size_t)n, "client 1 0 %llu\n", (unsigned long long)inuse);
 	snprintf(t + n, sizeof t - (size_t)n, "end\n");
@@ -485,15 +527,32 @@ static bool stats_listen(void)
 
 /* A guest's connect of host socket fd to an abstract name: true if it was
    one of RISC3D's (*r is then the result). */
+/* "rol-3d-<pid>": where a context sharing another's objects is opened,
+   the pid that context's process (rol-3d 0.20 on) */
+static bool share_name(const char *name, size_t len, char *out, size_t n)
+{
+	if (len < 8 || len >= n || memcmp(name, "rol-3d-", 7))
+		return false;
+	for (size_t i = 7; i < len; i++)
+		if (name[i] < '0' || name[i] > '9')
+			return false;
+	memcpy(out, name, len);
+	out[len] = 0;
+	return true;
+}
+
 bool risc3d_connect(int fd, const char *name, size_t len, int64_t *r)
 {
 	const char *file;
+	char shared[24];
 	if (len == 6 && !memcmp(name, "rol-3d", 6))
 		file = "rol-3d";
 	else if (len == 11 && !memcmp(name, "rol-3d-info", 11))
 		file = "rol-3d-info";
 	else if (len == 12 && !memcmp(name, "rol-3d-stats", 12))
 		file = "rol-3d-stats";
+	else if (share_name(name, len, shared, sizeof shared))
+		file = shared;
 	else
 		return false;
 	pthread_mutex_lock(&lock);

@@ -395,6 +395,41 @@ static gaddr build_stack(const struct loaded *l, int argc, char **argv, char **e
 #ifdef __APPLE__
 #include <sys/resource.h>
 #include "macwin.h"
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+
+/* The local network's interface: the one traffic for elsewhere leaves by, or
+   if that has no broadcasts (a VPN), the first that has. Nothing is sent. */
+static bool mac_lan_interface(char *name, size_t size)
+{
+	struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9) }, me = { 0 };
+	socklen_t len = sizeof me;
+	inet_pton(AF_INET, "192.0.2.1", &to.sin_addr);	/* (an address for documentation) */
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	bool out = s >= 0 && !connect(s, (struct sockaddr *)&to, sizeof to) && !getsockname(s, (struct sockaddr *)&me, &len);
+	if (s >= 0)
+		close(s);
+	struct ifaddrs *ifs, *best = NULL;
+	if (getifaddrs(&ifs))
+		return false;
+	for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+		if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_BROADCAST) ||
+		    (i->ifa_flags & IFF_LOOPBACK))
+			continue;
+		if (out && ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr == me.sin_addr.s_addr) {
+			best = i;
+			break;
+		}
+		if (!best)
+			best = i;
+	}
+	if (best)
+		snprintf(name, size, "%s", best->ifa_name);
+	freeifaddrs(ifs);
+	return best != NULL;
+}
 extern char **environ;
 static void *guest_main(void *arg) { thread_run(arg); }
 #endif
@@ -492,6 +527,11 @@ int main(int argc, char **argv, char **envp)
 			if (*list)
 				setenv("RISC_OS_Inet_Resolvers", list, 0);
 		}
+		/* Inet$EtherType, which RISC OS on Linux sets too: the interface
+		   LanManFS takes its address from */
+		char lan[32];
+		if (!getenv("RISC_OS_Inet_EtherType") && mac_lan_interface(lan, sizeof lan))
+			setenv("RISC_OS_Inet_EtherType", lan, 0);
 		/* strict hardware mode: StrictHW$On for !Boot's StrictHW (stricthw.c) */
 		if (stricthw_on())
 			setenv("RISC_OS_StrictHW_On", "1", 1);

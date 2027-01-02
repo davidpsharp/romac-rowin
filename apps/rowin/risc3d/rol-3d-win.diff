@@ -1,6 +1,27 @@
 --- ../../../third_party/riscos-risc3d/linux/rol-3d.c
 +++ work/rol-3d.c
-@@ -283,6 +283,18 @@
+@@ -66,7 +66,9 @@
+ #include "r3d_ops.h"
+ #include "r3d_shared.h"
+ /* (0.21) the GPU's figures for RISC3D_Statistics, on "rol-3d-stats" */
++#ifndef _WIN32
+ #include "rol3d_stats.c"
++#endif
+ 
+ #if defined __aarch64__ || defined __arm__
+ #define R3D_PAUSE() __asm__ volatile ("yield")
+@@ -82,6 +84,10 @@
+    commands (GL_EXT_direct_state_access, OP_TEMP_BIND); 7 = OP_UPLOADS
+    (0.8); 8 = shared contexts may be opened (0.20); none: 0.5 */
+ #define ROL3D_LEVEL 8
++#ifdef _WIN32
++/* a macro in Windows' headers on ARM64, and a GL function in server_gen.c's table */
++#undef MemoryBarrier
++#endif
+ #define GLDIR "/opt/riscos/gl"		/* a private Mesa, if the image has one */
+ 
+ /* The helper's own textures and buffers have names the program's never
+@@ -304,6 +310,18 @@
  static int
  gl_start (void)
  {
@@ -19,7 +40,19 @@
    if (access (GLDIR "/lib", F_OK) == 0)
      {
        setenv ("__EGL_VENDOR_LIBRARY_DIRS", GLDIR "/share/glvnd/egl_vendor.d", 0);
-@@ -1672,6 +1684,19 @@
+@@ -535,7 +553,11 @@
+       group_slots &= ~(1u << my_slot);
+     }
+   pthread_mutex_unlock (&group_lock);
++#ifdef _WIN32
+   if (last)
++    rowin_share_end ();
++#endif
++  if (last)
+     _exit (code);
+   thread_end ();
+ }
+@@ -1925,6 +1947,19 @@
  	const GLchar *s[2] = { "#version 100\n", (const GLchar *) (a + 2) };
  	GLint l[2] = { 13, (GLint) a[1] };
  	int mark = es_on_desktop && !memmem (s[1], (size_t) l[1], "#version", 8);
@@ -39,7 +72,65 @@
  	gl.ShaderSource (a[0], mark ? 2 : 1, s + !mark, l + !mark);
  	break;
        }
-@@ -2109,6 +2134,13 @@
+@@ -2009,6 +2044,20 @@
+ 		      es_on_desktop ? ", desktop OpenGL" : "");
+ 	    s = b;
+ 	  }
++#ifdef _WIN32
++	/* RoWin: what desktop OpenGL does as a matter of course,
++	   by the names an OpenGL ES program looks for */
++	if (a[0] == GL_EXTENSIONS && s && es_on_desktop)
++	  {
++	    static const char es[] = "GL_OES_rgb8_rgba8 GL_OES_depth24 GL_OES_packed_depth_stencil "
++	      "GL_EXT_texture_format_BGRA8888 ";
++	    size_t l = strlen (s);
++	    char *j = scratch (sizeof es + l);
++	    memcpy (j, es, sizeof es - 1);
++	    memcpy (j + sizeof es - 1, s, l + 1);
++	    s = j;
++	  }
++#endif
+ 	reply (s ? s : "", s ? strlen (s) + 1 : 1);
+ 	break;
+       }
+@@ -2021,6 +2070,20 @@
+ 	memset (r, 0, sizeof r);
+ 	if (op == OP_glGetIntegerv)
+ 	  {
++#ifdef _WIN32
++	    /* RoWin: limits only OpenGL ES counts in vectors; desktop
++	       OpenGL counts the same things in single numbers */
++	    GLenum one = !es_on_desktop ? 0 : a[0] == GL_MAX_VERTEX_UNIFORM_VECTORS ? GL_MAX_VERTEX_UNIFORM_COMPONENTS
++	      : a[0] == GL_MAX_FRAGMENT_UNIFORM_VECTORS ? GL_MAX_FRAGMENT_UNIFORM_COMPONENTS
++	      : a[0] == GL_MAX_VARYING_VECTORS ? GL_MAX_VARYING_FLOATS : 0;
++	    if (one)
++	      {
++		GLint v = 0;
++		gl.GetIntegerv (one, &v);
++		r[0] = (uint32_t) v / 4;
++	      }
++	    else
++#endif
+ 	    gl.GetIntegerv (a[0], (GLint *) r);
+ 	    if ((a[0] == GL_FRAMEBUFFER_BINDING || a[0] == GL_READ_FRAMEBUFFER_BINDING) && r[0] == fbo)
+ 	      r[0] = 0;
+@@ -2057,6 +2120,15 @@
+ 	gl.TexImage1D (a[0], (GLint) a[1], (GLint) a[2], (GLsizei) a[3], (GLint) a[4], a[5], a[6], pixels_at (a + 7));
+       break;
+     case OP_glTexImage2D:
++#ifdef _WIN32
++      /* RoWin: OpenGL ES may keep a picture as BGRA
++	 (GL_EXT_texture_format_BGRA8888); desktop OpenGL calls it RGBA8 */
++      if (es_on_desktop && a[2] == GL_BGRA)
++	{
++	  gl.TexImage2D (a[0], (GLint) a[1], GL_RGBA8, (GLsizei) a[3], (GLsizei) a[4], (GLint) a[5], a[6], a[7], pixels_at (a + 8));
++	  break;
++	}
++#endif
+       gl.TexImage2D (a[0], (GLint) a[1], (GLint) a[2], (GLsizei) a[3], (GLsizei) a[4], (GLint) a[5], a[6], a[7], pixels_at (a + 8));
+       break;
+     case OP_glTexImage3D:
+@@ -2362,6 +2434,13 @@
  	t[a[1]] = 0;
  	src[1] = t;
  	int mark = es_on_desktop && !strstr (t, "#version");
@@ -53,7 +144,35 @@
  	uint32_t r = gl.CreateShaderProgramv ? gl.CreateShaderProgramv (a[0], mark ? 2 : 1, src + !mark) : 0;
  	reply (&r, 4);
  	break;
-@@ -3225,6 +3257,37 @@
+@@ -2830,7 +2909,19 @@
+       logmsg ("rol-3d: %s\n", gl_error);
+       if (send (c, msg, strlen (msg) + 1, MSG_NOSIGNAL) < 0) { }
+       _exit (1);
++    }
++#ifdef _WIN32
++  if (!shared)
++    {
++      /* RoWin: a socket file beside Runway's others */
++      int l = rowin_share_listen ();
++      pthread_t t;
++      if (l < 0 || pthread_create (&t, 0, group_listen, (void *) (intptr_t) l))
++	logmsg ("rol-3d: no socket for shared contexts\n");
++      else
++	pthread_detach (t);
+     }
++#else
+   if (!shared)
+     {
+       /* (0.20) the socket for shared contexts; none, and there are none */
+@@ -2850,6 +2941,7 @@
+ 	}
+       pthread_attr_destroy (&at);
+     }
++#endif
+   /* "OK bytes pid" (0.20: the pid, for opening contexts that share) */
+   snprintf (msg, sizeof msg, "OK %u %d", R3D_AREA_BYTES, (int) getpid ());
+   union { char buf[CMSG_SPACE (sizeof (int))]; struct cmsghdr align; } ctl;
+@@ -3618,6 +3710,41 @@
  int
  main (int argc, char **argv)
  {
@@ -69,7 +188,9 @@
 +      int c = rowin_accept_one (argv[2], argv[3], argv[4]);
 +      if (c < 0)
 +	return 1;
-+      serve (c);
++      group_live = 1;
++      group_slots = 1;			/* (slot 0) */
++      serve (c, 0);
 +      return 0;
 +    }
 +  if (argc > 3 && !strcmp (argv[1], "--info"))
@@ -84,6 +205,8 @@
 +      else
 +	snprintf (out, sizeof out, "none %.190s", gl_error);
 +      logmsg ("rol-3d: draws with: %s\n", out);
++      /* (";share": contexts can share objects) */
++      strncat (out, ";share", sizeof out - strlen (out) - 1);
 +      rowin_info_loop (argv[2], argv[3], out);
 +      return 0;
 +    }
@@ -91,3 +214,29 @@
    if (argc > 2 && !strcmp (argv[1], "--replay"))
      return replay (argv[2], argc > 3 ? argv[3] : "frame", argc > 4 ? argv[4] : "/50");
    if (argc > 1 && !strcmp (argv[1], "--check"))
+@@ -3725,6 +3852,7 @@
+       struct pollfd pf[3] = { { l, POLLIN, 0 }, { li, POLLIN, 0 }, { ls, POLLIN, 0 } };	/* (-1s are skipped) */
+       if (poll (pf, 3, -1) < 0)
+ 	continue;
++#ifndef _WIN32
+       if (ls >= 0 && (pf[2].revents & POLLIN))
+ 	{
+ 	  int q = accept4 (ls, 0, 0, SOCK_CLOEXEC);
+@@ -3759,6 +3887,7 @@
+ 	      close (q);
+ 	    }
+ 	}
++#endif
+       if (li >= 0 && (pf[1].revents & POLLIN))
+ 	{
+ 	  int q = accept4 (li, 0, 0, SOCK_CLOEXEC);
+@@ -3804,7 +3933,9 @@
+ 	  serve (c, 0);
+ 	  _exit (0);
+ 	}
++#ifndef _WIN32
+       rs_add_child (kid);		/* (0.21: its figures, for "rol-3d-stats") */
++#endif
+       if (cf >= 0)
+ 	close (cf);
+       close (c);

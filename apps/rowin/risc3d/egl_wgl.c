@@ -50,8 +50,9 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 static EGLint error = EGL_SUCCESS;
 static EGLenum api = EGL_OPENGL_API;
 static HMODULE opengl;
-static HWND win;
-static HDC dc;
+/* each thread (contexts that share are threads) has its own window */
+static __thread HWND win;
+static __thread HDC dc;
 static HGLRC (WINAPI *create_attribs)(HDC, HGLRC, const int *);
 
 /* opengl32.dll and a hidden window with an OpenGL pixel format: true when
@@ -134,15 +135,10 @@ static EGLBoolean ChooseConfig(void *d, const EGLint *want, void **cfg, EGLint s
 	return 1;
 }
 
-static void *CreateContext(void *d, void *cfg, void *share, const EGLint *attrs)
+/* a context of the version asked for (0: the driver's default, its newest
+   compatibility profile), sharing with one that is current nowhere */
+static HGLRC make(int major, int minor, HGLRC share)
 {
-	(void)d; (void)cfg;
-	int major = 0, minor = 0;
-	for (const EGLint *a = attrs; a && a[0] != EGL_NONE; a += 2)
-		if (a[0] == EGL_CONTEXT_MAJOR_VERSION)
-			major = a[1];
-		else if (a[0] == EGL_CONTEXT_MINOR_VERSION)
-			minor = a[1];
 	HGLRC c = NULL;
 	if (major >= 3) {
 		/* wglCreateContextAttribsARB, found through a context of the
@@ -159,13 +155,42 @@ static void *CreateContext(void *d, void *cfg, void *share, const EGLint *attrs)
 			const int at[] = { WGL_CONTEXT_MAJOR_VERSION_ARB, major, WGL_CONTEXT_MINOR_VERSION_ARB, minor,
 					   WGL_CONTEXT_PROFILE_MASK_ARB,
 					   core ? WGL_CONTEXT_CORE_PROFILE_BIT_ARB : WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, 0 };
-			c = create_attribs(dc, (HGLRC)share, at);
+			c = create_attribs(dc, share, at);
 		}
-	} else {
-		c = wglCreateContext(dc);
-		if (c && share)
-			wglShareLists((HGLRC)share, c);
+		return c;
 	}
+	c = wglCreateContext(dc);
+	if (c && share && !wglShareLists(share, c)) {
+		wglDeleteContext(c);
+		c = NULL;
+	}
+	return c;
+}
+
+/* Windows won't share with a context that is current in another thread,
+   and a player's first one always is. So a second is made with it, sharing
+   its objects and never current, for the others to share with, one thread
+   at a time. */
+static HGLRC spare;
+static SRWLOCK spare_lock = SRWLOCK_INIT;
+
+static void *CreateContext(void *d, void *cfg, void *share, const EGLint *attrs)
+{
+	(void)d; (void)cfg;
+	int major = 0, minor = 0;
+	for (const EGLint *a = attrs; a && a[0] != EGL_NONE; a += 2)
+		if (a[0] == EGL_CONTEXT_MAJOR_VERSION)
+			major = a[1];
+		else if (a[0] == EGL_CONTEXT_MINOR_VERSION)
+			minor = a[1];
+	AcquireSRWLockExclusive(&spare_lock);
+	HGLRC c = start() && (!share || spare) ? make(major, minor, share ? spare : NULL) : NULL;
+	if (c && !share) {
+		if (spare)
+			wglDeleteContext(spare);
+		spare = make(major, minor, c);
+	}
+	ReleaseSRWLockExclusive(&spare_lock);
 	if (!c)
 		error = EGL_BAD_MATCH;
 	return c;

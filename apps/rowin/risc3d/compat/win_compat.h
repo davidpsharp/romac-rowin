@@ -175,6 +175,8 @@ struct r3dw_head {
 
 /* RoWin's own: main's _WIN32 part (rol-3d-win.diff) */
 int rowin_accept_one(const char *path, const char *event, const char *runway_pid);
+int rowin_share_listen(void);
+void rowin_share_end(void);
 void rowin_info_loop(const char *path, const char *event, const char *kind);
 void rowin_egl_table(void **fns);
 const char *rowin_es_shader(const char *src, int len, int *outlen);
